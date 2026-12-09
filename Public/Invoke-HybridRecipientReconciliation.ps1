@@ -236,19 +236,14 @@ function Invoke-HybridRecipientReconciliation {
             $directoryInventoryLoadedForCorrelation = $true
         }
         Write-Progress -Id $progressId -Activity $progressActivity `
-            -Status 'Correlating recipient identities and comparing attributes...' -PercentComplete 68
+            -Status 'Preparing recipient correlation...' -PercentComplete 68
         $correlations = @(Get-HrrCorrelations -OnPrem $compareOnPrem -Online $compareOnline `
-            -DirectoryObjects @($directory.Objects))
+            -DirectoryObjects @($directory.Objects) -ProgressId $progressId)
         $correlationIndex = 0
         $correlationTotal = $correlations.Count
+        $comparisonMatches = 0
+        $comparisonDiscrepancies = 0
         foreach ($correlation in $correlations) {
-            $correlationIndex++
-            if ($correlationIndex -eq 1 -or $correlationIndex -eq $correlationTotal -or $correlationIndex % 100 -eq 0) {
-                $correlationPercent = 68 + [int](12 * $correlationIndex / [Math]::Max(1, $correlationTotal))
-                Write-Progress -Id $progressId -Activity $progressActivity `
-                    -Status ("Comparing recipients {0} of {1}..." -f $correlationIndex, $correlationTotal) `
-                    -PercentComplete $correlationPercent
-            }
             $record = Compare-HrrPair $correlation
             if ((Test-HrrTypeExcluded $(if ($record.Online) { $record.Online } else { $record.OnPrem }) $ExcludeComparisonType)) {
                 Add-HrrRecordScenario $record 'ExcludedFromComparison'
@@ -266,6 +261,19 @@ function Invoke-HybridRecipientReconciliation {
                 Add-HrrRecordScenario $record 'UnsupportedRecipientType'
             }
             $records.Add($record)
+            $correlationIndex++
+            if ($record.ReconciliationStatus -eq 'Match') {
+                $comparisonMatches++
+            } else {
+                $comparisonDiscrepancies++
+            }
+            if ($correlationIndex -eq 1 -or $correlationIndex -eq $correlationTotal -or $correlationIndex % 100 -eq 0) {
+                $correlationPercent = 75 + [int](5 * $correlationIndex / [Math]::Max(1, $correlationTotal))
+                Write-Progress -Id $progressId -Activity $progressActivity `
+                    -Status ("Compared {0} of {1}; matches: {2}; discrepancies: {3} (comparison so far)." -f `
+                        $correlationIndex, $correlationTotal, $comparisonMatches, $comparisonDiscrepancies) `
+                    -PercentComplete $correlationPercent
+            }
         }
         foreach ($excludedRecipient in @($onPrem | Where-Object { Test-HrrTypeExcluded $_ $ExcludeComparisonType })) {
             $records.Add((New-HrrOutputRecord -OnPrem $excludedRecipient -Scenarios @('ExcludedRecipientType', 'ExcludedFromComparison')))
@@ -299,13 +307,13 @@ function Invoke-HybridRecipientReconciliation {
             -Status 'Planning and validating requested remediation...' -PercentComplete 84
         $assessmentIndex = 0
         foreach ($record in $records) {
-            $assessmentIndex++
-            if ($assessmentIndex -eq 1 -or $assessmentIndex -eq $records.Count -or $assessmentIndex % 100 -eq 0) {
+            if ($assessmentIndex -eq 0 -or $assessmentIndex % 100 -eq 0) {
                 $assessmentPercent = 84 + [int](4 * $assessmentIndex / [Math]::Max(1, $records.Count))
                 Write-Progress -Id $progressId -Activity $progressActivity `
                     -Status ("Evaluating recipients {0} of {1}..." -f $assessmentIndex, $records.Count) `
                     -PercentComplete $assessmentPercent
             }
+            $assessmentIndex++
             if ($record.DiscrepancyType -contains 'ExcludedFromComparison') {
                 continue
             }
@@ -439,6 +447,8 @@ function Invoke-HybridRecipientReconciliation {
             }
         }
 
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status ("Evaluating recipients {0} of {1}..." -f $assessmentIndex, $records.Count) -PercentComplete 88
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status 'Executing or previewing authorized actions...' -PercentComplete 89
         foreach ($record in $records) {

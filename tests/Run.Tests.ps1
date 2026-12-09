@@ -118,6 +118,39 @@ function Assert-Equal {
     $result = @(Get-HrrCorrelations -OnPrem @($local, $duplicate) -Online @($cloud))
     Assert-Equal $result[0].MatchConfidence 'Ambiguous' 'Duplicate strong identifiers must be ambiguous'
 
+    $result = @(Get-HrrCorrelations -OnPrem @($local) -Online @($cloud, $cloud) -ProgressId 1)
+    Assert-Equal $result.Count 3 'Many-to-one correlation must retain both cloud recipients and the unmatched local recipient'
+    Assert-Equal ($result[0].IdentityConflict -eq 'ManyToOne' -and $result[1].IdentityConflict -eq 'ManyToOne') $true `
+        'Every cloud recipient claiming the same on-premises identity must remain ambiguous'
+    Assert-Equal (@($script:HrrProgressEvents | Where-Object { $_.Status -like 'Correlating Exchange Online recipients*' }).Count -gt 0) $true `
+        'Correlation must report progress while matching cloud recipients'
+    $correlationProgress = @($script:HrrProgressEvents | Where-Object { $_.Status -like 'Correlating Exchange Online recipients*' })
+    Assert-Equal $correlationProgress[0].Status 'Correlating Exchange Online recipients 0 of 2...' `
+        'Correlation progress must not count recipients before they are processed'
+    Assert-Equal $correlationProgress[-1].Status 'Correlating Exchange Online recipients 2 of 2...' `
+        'Correlation progress must report the final completed count'
+    $script:HrrProgressEvents.Clear()
+
+    $duplicateAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=Duplicate,OU=Users,DC=example,DC=com'
+        'msDS-ExternalDirectoryObjectId' = 'cloud-ad-id'
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($adIdOnline) `
+        -DirectoryObjects @($adIdObject, $duplicateAd))
+    Assert-Equal $result[0].IdentityConflict 'DuplicateADExternalDirectoryObjectId' `
+        'Duplicate AD external directory IDs must remain ambiguous after indexing'
+
+    $duplicateDn = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=AD ID User,OU=Users,DC=example,DC=com'
+        'msDS-ExternalDirectoryObjectId' = 'other-id'
+    }) -Side OnPremises
+    $smtpOnlyOnline = New-TestRecipient ExchangeOnline '' 'ad-id@example.com' 'ad-id' `
+        '44444444-4444-4444-4444-444444444444'
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($smtpOnlyOnline) `
+        -DirectoryObjects @($adIdObject, $duplicateDn))
+    Assert-Equal $result[0].IdentityConflict 'AmbiguousADObjectMapping' `
+        'Multiple directory objects with the same DN must remain ambiguous'
+
     $differentName = New-TestRecipient ExchangeOnline 'cloud-other' 'nobody@example.com' 'nobody' '22222222-2222-2222-2222-222222222222' 'UserMailbox' 'Alex Example'
     $result = @(Get-HrrCorrelations -OnPrem @($local) -Online @($differentName))
     Assert-Equal $result[0].MatchConfidence 'None' 'Display name alone must never correlate'
@@ -392,6 +425,15 @@ function Assert-Equal {
             'Reconciliation must report discovery progress'
         Assert-Equal (@($script:HrrProgressEvents | Where-Object Completed).Count -gt 0) $true `
             'Reconciliation must complete its progress record'
+
+        $script:HrrProgressEvents.Clear()
+        $script:HrrMockOnline = @($matchedOnline, $onlineForProvisioning.Raw)
+        Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+            -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'comparison-progress') -LogPath '' | Out-Null
+        $comparisonProgress = @($script:HrrProgressEvents | Where-Object { $_.Status -like 'Compared *' })
+        Assert-Equal $comparisonProgress[-1].Status 'Compared 2 of 2; matches: 1; discrepancies: 1 (comparison so far).' `
+            'Comparison progress must count completed matches and discrepancies accurately'
+        $script:HrrMockOnline = @($matchedOnline)
 
         $cloudGuidMismatch = $matchedOnline | Select-Object *
         $cloudGuidMismatch.ExchangeGuid = '55555555-5555-5555-5555-555555555555'

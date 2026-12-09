@@ -193,6 +193,17 @@ function Test-HrrStrongIdentityConflict {
     return $null
 }
 
+function Add-HrrCorrelationIndexEntry {
+    param([hashtable]$Index, [AllowNull()][object]$Key, [object]$Value)
+
+    if (-not $Key) { return }
+    $indexKey = [string]$Key
+    if (-not $Index.ContainsKey($indexKey)) {
+        $Index[$indexKey] = [System.Collections.Generic.List[object]]::new()
+    }
+    $Index[$indexKey].Add($Value)
+}
+
 function Get-HrrCorrelations {
     param(
         [AllowEmptyCollection()]
@@ -200,38 +211,83 @@ function Get-HrrCorrelations {
         [AllowEmptyCollection()]
         [Parameter(Mandatory)][object[]]$Online,
         [AllowEmptyCollection()]
-        [object[]]$DirectoryObjects = @()
+        [object[]]$DirectoryObjects = @(),
+        [int]$ProgressId = -1
     )
 
     $results = [System.Collections.Generic.List[object]]::new()
     $claimedOnPrem = @{}
-
+    $indexes = @{}
+    $onPremByDn = @{}
+    $directoryByDn = @{}
+    $directoryByExternalId = @{}
+    $indexNames = @('ExternalDirectoryObjectId', 'ImmutableId', 'PrimarySmtpAddress', 'UserPrincipalName', 'ExchangeGuid', 'Alias')
+    $indexTotal = $OnPrem.Count + $DirectoryObjects.Count
+    $indexCount = 0
+    foreach ($local in $OnPrem) {
+        $family = Get-HrrRecipientFamily $local
+        if (-not $indexes.ContainsKey($family)) {
+            $indexes[$family] = @{}
+            foreach ($name in $indexNames) { $indexes[$family][$name] = @{} }
+        }
+        foreach ($name in $indexNames) {
+            Add-HrrCorrelationIndexEntry -Index $indexes[$family][$name] -Key $local.$name -Value $local
+        }
+        Add-HrrCorrelationIndexEntry -Index $onPremByDn -Key $local.DistinguishedName -Value $local
+        $indexCount++
+        if ($ProgressId -ge 0 -and ($indexCount -eq 1 -or $indexCount -eq $indexTotal -or $indexCount % 100 -eq 0)) {
+            Write-Progress -Id $ProgressId -Activity 'Hybrid recipient reconciliation' `
+                -Status ("Indexing on-premises and AD objects {0} of {1}..." -f $indexCount, $indexTotal) `
+                -PercentComplete (68 + [int](2 * $indexCount / [Math]::Max(1, $indexTotal)))
+        }
+    }
+    foreach ($directoryObject in $DirectoryObjects) {
+        Add-HrrCorrelationIndexEntry -Index $directoryByDn -Key $directoryObject.DistinguishedName -Value $directoryObject
+        Add-HrrCorrelationIndexEntry -Index $directoryByExternalId -Key $directoryObject.ADExternalDirectoryObjectId -Value $directoryObject
+        $indexCount++
+        if ($ProgressId -ge 0 -and ($indexCount -eq 1 -or $indexCount -eq $indexTotal -or $indexCount % 100 -eq 0)) {
+            Write-Progress -Id $ProgressId -Activity 'Hybrid recipient reconciliation' `
+                -Status ("Indexing on-premises and AD objects {0} of {1}..." -f $indexCount, $indexTotal) `
+                -PercentComplete (68 + [int](2 * $indexCount / [Math]::Max(1, $indexTotal)))
+        }
+    }
+    $cloudCount = 0
     foreach ($cloud in $Online) {
+        if ($ProgressId -ge 0 -and ($cloudCount -eq 0 -or $cloudCount % 100 -eq 0)) {
+            Write-Progress -Id $ProgressId -Activity 'Hybrid recipient reconciliation' `
+                -Status ("Correlating Exchange Online recipients {0} of {1}..." -f $cloudCount, $Online.Count) `
+                -PercentComplete (70 + [int](5 * $cloudCount / [Math]::Max(1, $Online.Count)))
+        }
+        $cloudCount++
         $cloudFamily = Get-HrrRecipientFamily $cloud
         $candidates = @()
         $matchMethod = $null
         $identityConflict = $null
         $keys = Get-HrrCorrelationKeys $cloud
         foreach ($key in $keys) {
-            $matches = @($OnPrem | Where-Object {
-                (Get-HrrRecipientFamily $_) -eq $cloudFamily -and
-                $_.($key.Name) -and $_.($key.Name) -eq $key.Value
-            })
+            $matches = @(
+                if ($indexes.ContainsKey($cloudFamily) -and $indexes[$cloudFamily][$key.Name].ContainsKey([string]$key.Value)) {
+                    $indexes[$cloudFamily][$key.Name][[string]$key.Value]
+                }
+            )
             if ($matches.Count -eq 0) {
                 if ($key.Name -eq 'ExternalDirectoryObjectId') {
-                    $adIdMatches = @($DirectoryObjects | Where-Object {
-                        $_.ADExternalDirectoryObjectId -and
-                        $_.ADExternalDirectoryObjectId -eq $cloud.ExternalDirectoryObjectId
-                    })
+                    $adIdMatches = @(
+                        if ($directoryByExternalId.ContainsKey([string]$cloud.ExternalDirectoryObjectId)) {
+                            $directoryByExternalId[[string]$cloud.ExternalDirectoryObjectId]
+                        }
+                    )
                     if ($adIdMatches.Count -gt 1) {
                         $matchMethod = 'ADExternalDirectoryObjectId'
                         $identityConflict = 'DuplicateADExternalDirectoryObjectId'
                         break
                     } elseif ($adIdMatches.Count -eq 1) {
                         $adDn = $adIdMatches[0].DistinguishedName
-                        $adMatchedRecipients = @($OnPrem | Where-Object {
-                            $adDn -and $_.DistinguishedName -and $_.DistinguishedName -eq $adDn
-                        })
+                        $adMatchedRecipients = @(
+                            if ($adDn -and $onPremByDn.ContainsKey([string]$adDn)) {
+                                $onPremByDn[[string]$adDn]
+                            }
+                        )
                         if ($adMatchedRecipients.Count -gt 1) {
                             $matchMethod = 'ADExternalDirectoryObjectId'
                             $identityConflict = 'DuplicateADRecipientMapping'
@@ -260,10 +316,11 @@ function Get-HrrCorrelations {
             }
 
             $candidate = $matches[0]
-            $adForCandidate = @($DirectoryObjects | Where-Object {
-                $_.DistinguishedName -and $candidate.DistinguishedName -and
-                $_.DistinguishedName -eq $candidate.DistinguishedName
-            })
+            $adForCandidate = @(
+                if ($candidate.DistinguishedName -and $directoryByDn.ContainsKey([string]$candidate.DistinguishedName)) {
+                    $directoryByDn[[string]$candidate.DistinguishedName]
+                }
+            )
             if ($adForCandidate.Count -gt 1) {
                 $identityConflict = 'AmbiguousADObjectMapping'
                 break
@@ -290,9 +347,7 @@ function Get-HrrCorrelations {
         if ($candidates.Count -eq 1) {
             $keyId = [string]$candidates[0].Identity
             if ($claimedOnPrem.ContainsKey($keyId)) {
-                $prior = @($results | Where-Object {
-                    $_.OnPrem -and [string]$_.OnPrem.Identity -eq $keyId
-                }) | Select-Object -First 1
+                $prior = $claimedOnPrem[$keyId]
                 if ($prior) {
                     $prior.OnPrem = $null
                     $prior.MatchConfidence = 'Ambiguous'
@@ -306,12 +361,13 @@ function Get-HrrCorrelations {
                 })
                 continue
             }
-            $claimedOnPrem[$keyId] = $true
-            $results.Add([pscustomobject]@{
+            $matchedResult = [pscustomobject]@{
                 Online = $cloud; OnPrem = $candidates[0]; MatchMethod = $matchMethod
                 MatchConfidence = if ($matchMethod -in @('ExternalDirectoryObjectId', 'ADExternalDirectoryObjectId', 'ImmutableId')) { 'High' } elseif ($matchMethod -in @('PrimarySmtpAddress', 'UserPrincipalName', 'ExchangeGuid')) { 'Medium' } else { 'Low' }
                 IdentityConflict = $null; Scenario = @()
-            })
+            }
+            $claimedOnPrem[$keyId] = $matchedResult
+            $results.Add($matchedResult)
         } elseif ($candidates.Count -gt 1) {
             $results.Add([pscustomobject]@{
                 Online = $cloud; OnPrem = $null; MatchMethod = $matchMethod
@@ -336,6 +392,11 @@ function Get-HrrCorrelations {
         }
     }
 
+    if ($ProgressId -ge 0 -and $Online.Count -gt 0) {
+        Write-Progress -Id $ProgressId -Activity 'Hybrid recipient reconciliation' `
+            -Status ("Correlating Exchange Online recipients {0} of {1}..." -f $cloudCount, $Online.Count) `
+            -PercentComplete 75
+    }
     $matchedIds = @{}
     foreach ($result in $results) {
         if ($result.OnPrem) {
