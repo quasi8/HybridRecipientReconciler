@@ -1,0 +1,694 @@
+function Get-HrrAdObjectKind {
+    param([Parameter(Mandatory)][object]$DirectoryObject)
+
+    $classes = @(Get-HrrProperty $DirectoryObject.Raw @('ObjectClass', 'objectClass') |
+        ForEach-Object { ([string]$_).ToLowerInvariant() })
+    if ($classes -contains 'user') { return 'User' }
+    if ($classes -contains 'contact') { return 'Contact' }
+    if ($classes -contains 'group') { return 'Group' }
+    return 'Unknown'
+}
+
+function Get-HrrAdObjectMatch {
+    param(
+        [Parameter(Mandatory)][object]$Recipient,
+        [AllowEmptyCollection()]
+        [Parameter(Mandatory)][object[]]$DirectoryObjects
+    )
+
+    foreach ($key in (Get-HrrCorrelationKeys $Recipient)) {
+        $adCandidates = [System.Collections.Generic.List[object]]::new()
+        foreach ($directoryObject in $DirectoryObjects) {
+            $values = switch ($key.Name) {
+                'PrimarySmtpAddress' { @($directoryObject.PrimarySmtpAddress, $directoryObject.Raw.mail, $directoryObject.Raw.proxyAddresses) }
+                'UserPrincipalName' { @($directoryObject.UserPrincipalName, $directoryObject.Raw.userPrincipalName) }
+                'Alias' { @($directoryObject.Alias, $directoryObject.Raw.mailNickname, $directoryObject.Raw.sAMAccountName) }
+                default { @($directoryObject.ExchangeGuid) }
+            }
+            $matchedValues = @($values | ForEach-Object { $_ } | Where-Object {
+                (ConvertTo-HrrNormalizedString $_ -Smtp) -eq $key.Value
+            })
+            if ($matchedValues.Count -gt 0) {
+                $adCandidates.Add($directoryObject)
+            }
+        }
+        if ($adCandidates.Count -gt 0) {
+            return [pscustomobject]@{
+                Objects = $adCandidates.ToArray()
+                MatchMethod = "AD$($key.Name)"
+            }
+        }
+    }
+    return [pscustomobject]@{ Objects = @(); MatchMethod = $null }
+}
+
+function Get-HrrProvisioningHandler {
+    param([Parameter(Mandatory)][object]$OnlineRecipient)
+
+    $type = [string]$OnlineRecipient.RecipientTypeDetails
+    switch -Regex ($type) {
+        '^(?i)(UserMailbox|SharedMailbox|RoomMailbox|EquipmentMailbox|RemoteUserMailbox|RemoteSharedMailbox|RemoteRoomMailbox|RemoteEquipmentMailbox)$' {
+            return [pscustomobject]@{ AdKind = 'User'; Cmdlet = 'Enable-RemoteMailbox'; RecipientKind = $type }
+        }
+        '^(?i)(MailUser|GuestMailUser)$' {
+            return [pscustomobject]@{ AdKind = 'User'; Cmdlet = 'Enable-MailUser'; RecipientKind = $type }
+        }
+        '^(?i)(MailContact)$' {
+            return [pscustomobject]@{ AdKind = 'Contact'; Cmdlet = 'Enable-MailContact'; RecipientKind = $type }
+        }
+        '^(?i)(MailUniversalDistributionGroup|MailUniversalSecurityGroup|MailNonUniversalGroup)$' {
+            return [pscustomobject]@{ AdKind = 'Group'; Cmdlet = 'Enable-DistributionGroup'; RecipientKind = $type }
+        }
+        default { return $null }
+    }
+}
+
+function Get-HrrProvisioningAssessment {
+    param(
+        [Parameter(Mandatory)][object]$Record,
+        [Parameter(Mandatory)][object]$DirectoryInventory,
+        [AllowEmptyCollection()]
+        [Parameter(Mandatory)][object[]]$OnPremRecipients,
+        [AllowNull()][string]$RemoteRoutingDomain,
+        [string[]]$ExcludedTypes = @()
+    )
+
+    $record.AdProvisioningStatus = $null
+    $record.AdRequiredObjectType = $null
+    $record.RecommendedExchangeAction = $null
+    $record.AdCorrelationMethod = $null
+    $record.AdObjectIdentity = $null
+    $record.RemediationChecks = @()
+    if (-not $Record.Online -or $Record.OnPrem) {
+        return
+    }
+
+    if (-not $DirectoryInventory.Available) {
+        $handler = Get-HrrProvisioningHandler $Record.Online
+        $record.AdProvisioningStatus = 'ManualADProvisioningRequired'
+        $record.AdRequiredObjectType = if ($handler) { $handler.AdKind } else { 'Undetermined; verify in Active Directory' }
+        $record.RecommendedExchangeAction = if ($handler) { "Verify or provision the correct AD object, then use $($handler.Cmdlet)" } else { 'Verify or provision the correct AD object manually, then enable its Exchange recipient' }
+        $record.ErrorMessage = $DirectoryInventory.Error
+        Add-HrrRecordScenario $record 'ManualADProvisioningRequired'
+        Add-HrrRecordScenario $record 'ADLookupUnavailable'
+        return
+    }
+
+    $match = Get-HrrAdObjectMatch -Recipient $Record.Online -DirectoryObjects $DirectoryInventory.Objects
+    if ($match.Objects.Count -eq 0) {
+        if ($DirectoryInventory.Source -ne 'ActiveDirectoryModule') {
+            $handler = Get-HrrProvisioningHandler $Record.Online
+            $record.AdProvisioningStatus = 'ManualADProvisioningRequired'
+            $record.AdRequiredObjectType = if ($handler) { $handler.AdKind } else { 'Depends on Exchange recipient type' }
+            $record.RecommendedExchangeAction = 'Confirm absence with an authoritative AD search; then manually provision the required object'
+            $record.ErrorMessage = 'The reduced Exchange directory inventory cannot prove that all non-mail-enabled AD object types are absent.'
+            Add-HrrRecordScenario $record 'ADLookupIncomplete'
+            Add-HrrRecordScenario $record 'ManualADProvisioningRequired'
+            return
+        }
+        $handler = Get-HrrProvisioningHandler $Record.Online
+        if (-not $Record.Online.PrimarySmtpAddress -and -not $Record.Online.UserPrincipalName -and
+            -not $Record.Online.Alias -and @($Record.Online.EmailAddresses).Count -eq 0) {
+            $record.AdProvisioningStatus = 'ManualADProvisioningRequired'
+            $record.AdRequiredObjectType = if ($handler) { $handler.AdKind } else { 'Unable to determine without a stable identity attribute' }
+            $record.RecommendedExchangeAction = 'Manually identify the AD object; do not provision automatically'
+            $record.ErrorMessage = 'No stable SMTP, UPN, alias, or proxy address is available for AD lookup.'
+            Add-HrrRecordScenario $record 'ManualADProvisioningRequired'
+            Add-HrrRecordScenario $record 'ManualInvestigationRequired'
+            return
+        }
+        $record.AdProvisioningStatus = 'NoCorrespondingADAccountFound'
+        $record.AdRequiredObjectType = if ($handler) { $handler.AdKind } else { 'Depends on Exchange recipient type; unsupported recipient requires investigation' }
+        $record.RecommendedExchangeAction = if ($handler) { "Manually provision an existing '$($handler.AdKind)' object, then use $($handler.Cmdlet)" } else { 'Manually provision the required AD object and determine a supported Exchange recipient action' }
+        Add-HrrRecordScenario $record 'NoCorrespondingADAccountFound'
+        Add-HrrRecordScenario $record 'ManualADProvisioningRequired'
+        return
+    }
+    if ($match.Objects.Count -gt 1) {
+        $record.AdProvisioningStatus = 'ExistingADAccountConflictingOrIncompatibleAttributes'
+        $record.ErrorMessage = "Multiple AD objects matched using $($match.MatchMethod)."
+        Add-HrrRecordScenario $record 'ExistingADAccountConflictingOrIncompatibleAttributes'
+        Add-HrrRecordScenario $record 'ManualInvestigationRequired'
+        return
+    }
+
+    $adObject = $match.Objects[0]
+    $handler = Get-HrrProvisioningHandler $Record.Online
+    $record.AdCorrelationMethod = $match.MatchMethod
+    $record.AdObjectIdentity = $adObject.DistinguishedName
+    $record.AdObjectStatus = 'ExistingADAccountWithoutExchangeRecipient'
+    if (-not $record.AdObjectIdentity) {
+        $record.AdObjectIdentity = [string](Get-HrrProperty $adObject.Raw @('DistinguishedName', 'Identity'))
+    }
+    $record.AdRequiredObjectType = if ($handler) { $handler.AdKind } else { 'Existing AD object of a supported type' }
+    $record.RecommendedExchangeAction = if ($handler) { $handler.Cmdlet } else { 'Manual Exchange recipient provisioning; recipient type is unsupported' }
+
+    if (-not $handler) {
+        $record.AdProvisioningStatus = 'ExistingADAccountConflictingOrIncompatibleAttributes'
+        Add-HrrRecordScenario $record 'UnsupportedRecipientType'
+        Add-HrrRecordScenario $record 'ExistingADAccountConflictingOrIncompatibleAttributes'
+        Add-HrrRecordScenario $record 'ManualADProvisioningRequired'
+        return
+    }
+
+    $checks = [System.Collections.Generic.List[string]]::new()
+    if ($Record.IdentityConflict) {
+        $checks.Add("Recipient correlation is blocked by conflicting $($Record.IdentityConflict) values.")
+    }
+    if ($match.MatchMethod -eq 'ADAlias') {
+        $checks.Add('The AD match is based only on alias; a unique SMTP or UPN match is required for automatic provisioning.')
+    }
+    $kind = Get-HrrAdObjectKind $adObject
+    if ($kind -ne $handler.AdKind) {
+        $checks.Add("AD object is '$kind'; expected '$($handler.AdKind)'.")
+    }
+    $adPrimarySmtp = ConvertTo-HrrNormalizedString (Get-HrrProperty $adObject.Raw @('mail')) -Smtp
+    $adUpn = ConvertTo-HrrNormalizedString (Get-HrrProperty $adObject.Raw @('userPrincipalName'))
+    $adAlias = ConvertTo-HrrNormalizedString (Get-HrrProperty $adObject.Raw @('mailNickname'))
+    if ($adPrimarySmtp -and $Record.Online.PrimarySmtpAddress -and
+        $adPrimarySmtp -ne $Record.Online.PrimarySmtpAddress -and
+        @($adObject.EmailAddresses | ForEach-Object { ConvertTo-HrrNormalizedString $_ -Smtp }) -notcontains $Record.Online.PrimarySmtpAddress) {
+        $checks.Add("Existing AD mail value '$adPrimarySmtp' conflicts with the Exchange Online primary SMTP address.")
+    }
+    if ($adUpn -and $Record.Online.UserPrincipalName -and $adUpn -ne $Record.Online.UserPrincipalName) {
+        $checks.Add("Existing AD UPN '$adUpn' conflicts with the Exchange Online UPN.")
+    }
+    if ($adAlias -and $Record.Online.Alias -and $adAlias -ne $Record.Online.Alias) {
+        $checks.Add("Existing AD alias '$adAlias' conflicts with the Exchange Online alias.")
+    }
+    $recipientType = [string]$Record.Online.RecipientTypeDetails
+    if ($ExcludedTypes -contains $recipientType -or $ExcludedTypes -contains $Record.Online.RecipientType) {
+        $checks.Add('Recipient type is excluded from on-premises object provisioning.')
+    }
+    if (-not $Record.Online.Alias -or -not $Record.Online.PrimarySmtpAddress) {
+        $checks.Add('Alias and primary SMTP address are required.')
+    }
+
+    if ($handler.Cmdlet -eq 'Enable-RemoteMailbox') {
+        if (-not $RemoteRoutingDomain) {
+            $checks.Add('A remote routing domain could not be confidently determined.')
+        }
+        if (-not $Record.Online.ExchangeGuid -or $Record.Online.ExchangeGuid -like 'INVALID:*') {
+            $checks.Add('A valid Exchange GUID is required for remote mailbox provisioning.')
+        }
+        if ($RemoteRoutingDomain -and $Record.Online.Alias) {
+            $expectedRoutingAddress = "$($Record.Online.Alias)@$RemoteRoutingDomain".ToLowerInvariant()
+            if (@($OnPremRecipients | Where-Object {
+                $_.RemoteRoutingAddress -eq $expectedRoutingAddress
+            }).Count -gt 0) {
+                $checks.Add('Another on-premises recipient already uses the proposed remote routing address.')
+            }
+        }
+    } elseif ($handler.Cmdlet -eq 'Enable-MailUser' -and -not $Record.Online.ExternalEmailAddress) {
+        $checks.Add('ExternalEmailAddress is required to enable an existing AD user as a mail user.')
+    }
+
+    $dn = $record.AdObjectIdentity
+    if (-not $dn) {
+        $checks.Add('The matched AD object does not expose a distinguished name.')
+    }
+
+    if ($kind -eq 'Group') {
+        $groupType = Get-HrrProperty $adObject.Raw @('groupType')
+        if ($null -eq $groupType -or (([long]$groupType -band 8) -eq 0)) {
+            $checks.Add('The AD group is not confirmed to be a universal group.')
+        }
+        if ($handler.RecipientKind -match '(?i)SecurityGroup' -and
+            ($null -eq $groupType -or (([long]$groupType -band 0x80000000L) -eq 0))) {
+            $checks.Add('The AD group is not confirmed to be a security group.')
+        }
+        if ($handler.RecipientKind -match '(?i)DistributionGroup' -and
+            $null -ne $groupType -and (([long]$groupType -band 0x80000000L) -ne 0)) {
+            $checks.Add('The AD security group does not match the Exchange distribution-group type.')
+        }
+    }
+    if ($handler.Cmdlet -eq 'Enable-MailContact' -and -not $Record.Online.ExternalEmailAddress) {
+        $checks.Add('ExternalEmailAddress is required to enable an existing AD contact as a mail contact.')
+    }
+
+    $onlineAddresses = @($Record.Online.EmailAddresses | ForEach-Object {
+        ConvertTo-HrrNormalizedString $_ -Smtp
+    } | Where-Object { $_ })
+    $existingRecipientConflicts = @($OnPremRecipients | Where-Object {
+        $_.PrimarySmtpAddress -eq $Record.Online.PrimarySmtpAddress -or
+        ($Record.Online.Alias -and $_.Alias -eq $Record.Online.Alias) -or
+        ($Record.Online.UserPrincipalName -and $_.UserPrincipalName -eq $Record.Online.UserPrincipalName) -or
+        (@($_.EmailAddresses | ForEach-Object { ConvertTo-HrrNormalizedString $_ -Smtp } |
+            Where-Object { $onlineAddresses -contains $_ }).Count -gt 0) -or
+        ($_.DistinguishedName -and $_.DistinguishedName -eq $record.AdObjectIdentity)
+    })
+    if ($existingRecipientConflicts.Count -gt 0) {
+        $checks.Add('An on-premises Exchange recipient already conflicts with this SMTP address, alias, or UPN.')
+    }
+    if ($Record.Online.ExchangeGuid -and @($OnPremRecipients | Where-Object {
+        $_.ExchangeGuid -eq $Record.Online.ExchangeGuid
+    }).Count -gt 0) {
+        $checks.Add('An on-premises Exchange recipient already uses this Exchange GUID.')
+    }
+
+    $enableCommand = Get-Command $handler.Cmdlet -ErrorAction SilentlyContinue
+    if (-not $enableCommand) {
+        $checks.Add("Required Exchange cmdlet '$($handler.Cmdlet)' is unavailable.")
+    } else {
+        $requiredEnableParameters = switch ($handler.Cmdlet) {
+            'Enable-RemoteMailbox' { @('Identity', 'RemoteRoutingAddress', 'Alias') }
+            'Enable-MailUser' { @('Identity', 'ExternalEmailAddress', 'Alias') }
+            'Enable-MailContact' { @('Identity', 'ExternalEmailAddress', 'Alias') }
+            'Enable-DistributionGroup' { @('Identity', 'Alias') }
+        }
+        foreach ($requiredParameter in $requiredEnableParameters) {
+            if (-not $enableCommand.Parameters.ContainsKey($requiredParameter)) {
+                $checks.Add("Exchange cmdlet does not support required parameter '$requiredParameter'.")
+            }
+        }
+        if ($handler.Cmdlet -eq 'Enable-RemoteMailbox') {
+            $kindSwitch = switch -Regex ($handler.RecipientKind) {
+                '(?i)^SharedMailbox$' { 'Shared'; break }
+                '(?i)^RoomMailbox$' { 'Room'; break }
+                '(?i)^EquipmentMailbox$' { 'Equipment'; break }
+            }
+            if ($kindSwitch -and -not $enableCommand.Parameters.ContainsKey($kindSwitch)) {
+                $checks.Add("Exchange cmdlet does not support required recipient-type switch '$kindSwitch'.")
+            }
+            $setter = Get-Command Set-RemoteMailbox -ErrorAction SilentlyContinue
+        } else {
+            $setterName = switch ($handler.Cmdlet) {
+                'Enable-MailUser' { 'Set-MailUser' }
+                'Enable-MailContact' { 'Set-MailContact' }
+                'Enable-DistributionGroup' { 'Set-DistributionGroup' }
+            }
+            $setter = Get-Command $setterName -ErrorAction SilentlyContinue
+        }
+        if (-not $setter) {
+            $checks.Add('The required Exchange recipient setter is unavailable.')
+        } else {
+            foreach ($requiredParameter in @('Identity', 'Alias', 'PrimarySmtpAddress', 'EmailAddresses')) {
+                if (-not $setter.Parameters.ContainsKey($requiredParameter)) {
+                    $checks.Add("Exchange setter does not support required parameter '$requiredParameter'.")
+                }
+            }
+            if ($Record.Online.ExternalEmailAddress -and
+                -not $setter.Parameters.ContainsKey('ExternalEmailAddress')) {
+                $checks.Add('Exchange setter cannot preserve the existing ExternalEmailAddress.')
+            }
+            if ($handler.Cmdlet -eq 'Enable-RemoteMailbox') {
+                foreach ($requiredParameter in @('RemoteRoutingAddress', 'ExchangeGuid')) {
+                    if (-not $setter.Parameters.ContainsKey($requiredParameter)) {
+                        $checks.Add("Set-RemoteMailbox does not support required parameter '$requiredParameter'.")
+                    }
+                }
+            }
+        }
+    }
+
+    $record.RemediationChecks = @($checks.ToArray())
+    if ($checks.Count -eq 0) {
+        $record.AdProvisioningStatus = 'ExistingADAccountEligibleForExchangeRecipientProvisioning'
+        $record.RemediationEligible = $true
+        Add-HrrRecordScenario $record 'ExistingADAccountWithoutExchangeRecipient'
+        Add-HrrRecordScenario $record 'ExistingADAccountEligibleForExchangeRecipientProvisioning'
+    } else {
+        $record.AdProvisioningStatus = 'ExistingADAccountConflictingOrIncompatibleAttributes'
+        $record.ErrorMessage = $checks -join ' '
+        Add-HrrRecordScenario $record 'ExistingADAccountWithoutExchangeRecipient'
+        Add-HrrRecordScenario $record 'ExistingADAccountConflictingOrIncompatibleAttributes'
+        Add-HrrRecordScenario $record 'ManualADProvisioningRequired'
+    }
+}
+
+function Get-HrrRoutingDomain {
+    param(
+        [Parameter(Mandatory)][object]$Online,
+        [AllowNull()][string]$ConfiguredDomain
+    )
+
+    if ($ConfiguredDomain) {
+        if ($ConfiguredDomain -notmatch '^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$') {
+            return [pscustomobject]@{ Domain = $null; Error = "Configured remote routing domain '$ConfiguredDomain' is invalid." }
+        }
+        return [pscustomobject]@{ Domain = $ConfiguredDomain.ToLowerInvariant(); Error = $null }
+    }
+
+    $domains = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $addresses = @($Online.ExternalEmailAddress) + @($Online.EmailAddresses)
+    foreach ($address in $addresses) {
+        $normalizedAddress = ConvertTo-HrrNormalizedString $address -Smtp
+        if ($normalizedAddress -match '^[^@]+@([a-z0-9-]+\.mail\.onmicrosoft\.(?:com|us|de|cn))$') {
+            [void]$domains.Add($Matches[1].ToLowerInvariant())
+        }
+    }
+    if ($domains.Count -eq 1) {
+        return [pscustomobject]@{ Domain = @($domains)[0]; Error = $null }
+    }
+    if ($domains.Count -gt 1) {
+        return [pscustomobject]@{ Domain = $null; Error = 'Multiple tenant routing domains were found; configure RemoteRoutingDomain explicitly.' }
+    }
+    return [pscustomobject]@{ Domain = $null; Error = 'No confident tenant remote routing domain was found; configure RemoteRoutingDomain explicitly.' }
+}
+
+function Invoke-HrrCreateExistingAdRecipient {
+    param(
+        [Parameter(Mandatory)][object]$Record,
+        [AllowEmptyString()][string]$RemoteRoutingDomain,
+        [Parameter(Mandatory)][string]$OperationId
+    )
+
+    $handler = Get-HrrProvisioningHandler $Record.Online
+    $identity = $Record.AdObjectIdentity
+    $params = @{ Identity = $identity; ErrorAction = 'Stop' }
+    switch ($handler.Cmdlet) {
+        'Enable-RemoteMailbox' {
+            $params.RemoteRoutingAddress = "$($Record.Online.Alias)@$RemoteRoutingDomain"
+            if ($handler.RecipientKind -match '^(?i)SharedMailbox$') { $params.Shared = $true }
+            if ($handler.RecipientKind -match '^(?i)RoomMailbox$') { $params.Room = $true }
+            if ($handler.RecipientKind -match '^(?i)EquipmentMailbox$') { $params.Equipment = $true }
+            if ($Record.Online.Alias) { $params.Alias = $Record.Online.Alias }
+        }
+        'Enable-MailUser' {
+            $params.ExternalEmailAddress = $Record.Online.ExternalEmailAddress
+            if ($Record.Online.Alias) { $params.Alias = $Record.Online.Alias }
+        }
+        'Enable-MailContact' {
+            $params.ExternalEmailAddress = $Record.Online.ExternalEmailAddress
+            if ($Record.Online.Alias) { $params.Alias = $Record.Online.Alias }
+        }
+        'Enable-DistributionGroup' {
+            if ($Record.Online.Alias) { $params.Alias = $Record.Online.Alias }
+        }
+        default { throw "No safe provisioning handler exists for '$($Record.Online.RecipientTypeDetails)'." }
+    }
+
+    $command = Get-Command $handler.Cmdlet -ErrorAction Stop
+    foreach ($key in @($params.Keys)) {
+        if (-not $command.Parameters.ContainsKey($key)) {
+            throw "Required Exchange enablement parameter '$key' is unavailable."
+        }
+    }
+    & $handler.Cmdlet @params
+
+    $setterName = switch ($handler.Cmdlet) {
+        'Enable-RemoteMailbox' { 'Set-RemoteMailbox' }
+        'Enable-MailUser' { 'Set-MailUser' }
+        'Enable-MailContact' { 'Set-MailContact' }
+        'Enable-DistributionGroup' { 'Set-DistributionGroup' }
+    }
+    $setterParameters = @{
+        Identity = $identity
+        Alias = $Record.Online.Alias
+        PrimarySmtpAddress = $Record.Online.PrimarySmtpAddress
+        EmailAddresses = @($Record.Online.EmailAddresses)
+        ErrorAction = 'Stop'
+    }
+    if ($handler.Cmdlet -eq 'Enable-RemoteMailbox') {
+        $remote = "$($Record.Online.Alias)@$RemoteRoutingDomain"
+        $setterParameters.RemoteRoutingAddress = $remote
+        $setterParameters.ExchangeGuid = [guid]$Record.Online.ExchangeGuid
+    } elseif ($Record.Online.ExternalEmailAddress) {
+        $setterParameters.ExternalEmailAddress = $Record.Online.ExternalEmailAddress
+    }
+    $setterCommand = Get-Command $setterName -ErrorAction Stop
+    foreach ($key in @($setterParameters.Keys)) {
+        if (-not $setterCommand.Parameters.ContainsKey($key)) {
+            throw "Required Exchange setter parameter '$key' is unavailable."
+        }
+    }
+    & $setterName @setterParameters
+
+    $verified = if ($handler.Cmdlet -eq 'Enable-RemoteMailbox') {
+        Get-RemoteMailbox -Identity $identity -ErrorAction Stop
+    } else {
+        Get-Recipient -Identity $identity -ErrorAction Stop
+    }
+    if (-not $verified) {
+        throw 'Exchange recipient provisioning returned without a retrievable recipient.'
+    }
+    $verifiedSnapshot = ConvertTo-HrrSnapshot -Recipient $verified -Side OnPremises
+    if ($verifiedSnapshot.Alias -ne $Record.Online.Alias -or
+        $verifiedSnapshot.PrimarySmtpAddress -ne $Record.Online.PrimarySmtpAddress) {
+        throw 'Exchange recipient creation verification failed for alias or primary SMTP address.'
+    }
+    if ($handler.Cmdlet -eq 'Enable-RemoteMailbox' -and
+        ($verifiedSnapshot.RemoteRoutingAddress -ne "$($Record.Online.Alias)@$RemoteRoutingDomain".ToLowerInvariant() -or
+         $verifiedSnapshot.ExchangeGuid -ne $Record.Online.ExchangeGuid)) {
+        throw 'Remote mailbox creation verification failed for routing address or Exchange GUID.'
+    }
+    $Record.RemediationStatus = 'ExchangeRecipientCreationSuccessful'
+    $Record.AdProvisioningStatus = 'ExchangeRecipientCreationSuccessful'
+    $Record.RemediationAction = $handler.Cmdlet
+    Add-HrrRecordScenario $Record 'ExchangeRecipientCreationSuccessful'
+    return [pscustomobject]@{
+        ExecutionId = $OperationId
+        Timestamp = [DateTime]::UtcNow.ToString('o')
+        Action = $handler.Cmdlet
+        Identity = $identity
+        Before = $null
+        After = [string]$verified.Identity
+        Status = 'Success'
+        Error = $null
+    }
+}
+
+function Invoke-HrrRepairRemoteRoutingAddress {
+    param(
+        [Parameter(Mandatory)][object]$Record,
+        [Parameter(Mandatory)][string]$RemoteRoutingDomain,
+        [Parameter(Mandatory)][string]$ExecutionId
+    )
+
+    if (-not $Record.OnPrem -or (Get-HrrRecipientFamily $Record.OnPrem) -ne 'Mailbox') {
+        throw 'A correlated on-premises mailbox recipient is required.'
+    }
+    $expected = "$($Record.OnPrem.Alias)@$RemoteRoutingDomain"
+    if ($expected -notmatch '^[^@\s]+@[^@\s]+$') {
+        throw 'The derived remote routing address is invalid.'
+    }
+    $command = Get-Command Set-RemoteMailbox -ErrorAction Stop
+    if (-not $command.Parameters.ContainsKey('RemoteRoutingAddress')) {
+        throw 'Set-RemoteMailbox does not support RemoteRoutingAddress in this Exchange environment.'
+    }
+    $before = $Record.OnPrem.RemoteRoutingAddress
+    Set-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -RemoteRoutingAddress $expected -ErrorAction Stop
+    $verified = Get-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -ErrorAction Stop
+    $after = ConvertTo-HrrNormalizedString (Get-HrrProperty $verified @('RemoteRoutingAddress')) -Smtp
+    if ($after -ne $expected.ToLowerInvariant()) {
+        throw "Remote routing address verification failed; expected '$expected', received '$after'."
+    }
+    $Record.OnPremRemoteRoutingAddress = $after
+    $Record.RemediationStatus = 'Success'
+    return [pscustomobject]@{
+        ExecutionId = $ExecutionId
+        Timestamp = [DateTime]::UtcNow.ToString('o')
+        Action = 'FixRemoteRoutingAddress'
+        Identity = $Record.OnPrem.DistinguishedName
+        Before = $before
+        After = $after
+        Status = 'Success'
+        Error = $null
+    }
+}
+
+function Invoke-HrrRepairExchangeGuid {
+    param(
+        [Parameter(Mandatory)][object]$Record,
+        [Parameter(Mandatory)][string]$ExecutionId,
+        [Parameter(Mandatory)][ValidateSet('OnPremises', 'ExchangeOnline', 'Automatic')][string]$Authority
+    )
+
+    if ($Authority -eq 'Automatic') {
+        throw 'Automatic authority cannot confidently resolve an Exchange GUID conflict; select an authoritative source explicitly.'
+    }
+    if ($Authority -ne 'ExchangeOnline') {
+        throw 'On-premises authority does not authorize replacing the authoritative on-premises Exchange GUID; synchronized cloud-side changes require synchronization or manual repair.'
+    }
+    if ($null -eq $Record.Online.IsDirSynced -or [bool]$Record.Online.IsDirSynced) {
+        throw 'Exchange Online authority is not eligible for GUID repair when synchronization state is true or unknown.'
+    }
+    if (-not $Record.OnPrem -or (Get-HrrRecipientFamily $Record.OnPrem) -ne 'Mailbox') {
+        throw 'A correlated on-premises mailbox recipient is required.'
+    }
+    $guid = ConvertTo-HrrGuid $Record.Online.ExchangeGuid
+    if (-not $guid -or $guid -like 'INVALID:*') {
+        throw 'The selected authoritative Exchange Online GUID is missing or invalid.'
+    }
+    $command = Get-Command Set-RemoteMailbox -ErrorAction Stop
+    if (-not $command.Parameters.ContainsKey('ExchangeGuid')) {
+        throw 'Set-RemoteMailbox does not support ExchangeGuid in this Exchange environment.'
+    }
+    $before = $Record.OnPrem.ExchangeGuid
+    Set-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -ExchangeGuid ([guid]$guid) -ErrorAction Stop
+    $verified = Get-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -ErrorAction Stop
+    $after = ConvertTo-HrrGuid (Get-HrrProperty $verified @('ExchangeGuid'))
+    if ($after -ne $guid) {
+        throw "Exchange GUID verification failed; expected '$guid', received '$after'."
+    }
+    $Record.OnPremExchangeGuid = $after
+    $Record.RemediationStatus = 'Success'
+    return [pscustomobject]@{
+        ExecutionId = $ExecutionId
+        Timestamp = [DateTime]::UtcNow.ToString('o')
+        Action = 'FixExchangeGuid'
+        Identity = $Record.OnPrem.DistinguishedName
+        Before = $before
+        After = $after
+        Status = 'Success'
+        Error = $null
+    }
+}
+
+function Write-HrrJsonLog {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][object]$Event
+    )
+    $directory = Split-Path -Parent $Path
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null
+    }
+    $Event | ConvertTo-Json -Depth 8 -Compress | Add-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
+}
+
+function Test-HrrLogLevel {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Error', 'Warning', 'Information', 'Verbose')][string]$ConfiguredLevel,
+        [Parameter(Mandatory)][ValidateSet('Error', 'Warning', 'Information', 'Verbose')][string]$EventLevel
+    )
+    $rank = @{ Error = 1; Warning = 2; Information = 3; Verbose = 4 }
+    return ($rank[$EventLevel] -le $rank[$ConfiguredLevel])
+}
+
+function Export-HrrCsvRows {
+    param(
+        [AllowEmptyCollection()]
+        [Parameter(Mandatory)][object[]]$Rows,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string[]]$Columns
+    )
+    if ($Rows.Count -eq 0) {
+        $header = '"' + ($Columns -join '","') + '"'
+        Set-Content -LiteralPath $Path -Value $header -Encoding UTF8 -ErrorAction Stop
+        return
+    }
+
+    $parameters = @{
+        LiteralPath = $Path
+        Encoding = 'UTF8'
+        ErrorAction = 'Stop'
+    }
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        $parameters.NoTypeInformation = $true
+    }
+    $Rows | Export-Csv @parameters
+}
+
+function Export-HrrReports {
+    param(
+        [AllowEmptyCollection()]
+        [Parameter(Mandatory)][object[]]$Records,
+        [Parameter(Mandatory)][object]$Metadata,
+        [Parameter(Mandatory)][string]$OutputPath,
+        [Parameter(Mandatory)][ValidateSet('HTML', 'CSV', 'Both')][string]$Format,
+        [switch]$SeparateScenarioCsv,
+        [switch]$IncludeTimestamp
+    )
+
+    if (-not (Test-Path -LiteralPath $OutputPath)) {
+        New-Item -ItemType Directory -Path $OutputPath -Force -ErrorAction Stop | Out-Null
+    }
+    $suffix = if ($IncludeTimestamp) { "_$($Metadata.StartedAt.ToString('yyyyMMdd_HHmmss'))" } else { '' }
+    $base = "HybridRecipientReconciliation$suffix"
+    $rows = @($Records | ForEach-Object {
+        $row = Get-HrrReportRow $_
+        $row | Add-Member -NotePropertyName ExecutionId -NotePropertyValue $Metadata.ExecutionId -PassThru |
+            Add-Member -NotePropertyName ExecutionTimestampUtc -NotePropertyValue $Metadata.StartedAt.ToUniversalTime().ToString('o') -PassThru |
+            Add-Member -NotePropertyName ExecutionMode -NotePropertyValue $Metadata.Mode -PassThru
+    })
+    $files = [System.Collections.Generic.List[string]]::new()
+
+    if ($Format -in @('CSV', 'Both')) {
+        $csvPath = Join-Path $OutputPath "$base.csv"
+        $columns = @(
+            'DisplayName', 'Alias', 'PrimarySmtpAddress', 'UserPrincipalName', 'RecipientType',
+            'ExternalDirectoryObjectId', 'IsDirSynced', 'OnPremExchangeGuid', 'OnlineExchangeGuid',
+            'OnPremRemoteRoutingAddress', 'OnlineRoutingAddress', 'OnlineExternalEmailAddress',
+            'OnPremProxyAddresses', 'OnlineProxyAddresses', 'ProxyAddressDifferences',
+            'MatchMethod', 'MatchConfidence', 'ProposedChanges', 'ReconciliationStatus',
+            'DiscrepancyType', 'AdObjectStatus', 'AdProvisioningStatus', 'AdRequiredObjectType',
+            'RecommendedExchangeAction', 'AdCorrelationMethod', 'AdObjectIdentity', 'RemediationChecks',
+            'RemediationEligible', 'RemediationAction', 'RemediationStatus', 'ErrorMessage',
+            'ExecutionId', 'ExecutionTimestampUtc', 'ExecutionMode'
+        )
+        Export-HrrCsvRows -Rows $rows -Path $csvPath -Columns $columns
+        $files.Add($csvPath)
+        if ($SeparateScenarioCsv) {
+            foreach ($scenario in @($Records.DiscrepancyType | ForEach-Object { $_ } | Sort-Object -Unique)) {
+                $safeScenario = $scenario -replace '[^A-Za-z0-9_-]', '_'
+                $scenarioPath = Join-Path $OutputPath "${base}_$safeScenario.csv"
+                $scenarioRows = @($Records | Where-Object { $_.DiscrepancyType -contains $scenario } |
+                    ForEach-Object {
+                        $row = Get-HrrReportRow $_
+                        $row | Add-Member -NotePropertyName ExecutionId -NotePropertyValue $Metadata.ExecutionId -PassThru |
+                            Add-Member -NotePropertyName ExecutionTimestampUtc -NotePropertyValue $Metadata.StartedAt.ToUniversalTime().ToString('o') -PassThru |
+                            Add-Member -NotePropertyName ExecutionMode -NotePropertyValue $Metadata.Mode -PassThru
+                    })
+                Export-HrrCsvRows -Rows $scenarioRows -Path $scenarioPath -Columns $columns
+                $files.Add($scenarioPath)
+            }
+        }
+    }
+
+    if ($Format -in @('HTML', 'Both')) {
+        $summary = [pscustomobject]@{
+            ExecutionId = $Metadata.ExecutionId
+            StartedAtUtc = $Metadata.StartedAt.ToUniversalTime().ToString('o')
+            Mode = $Metadata.Mode
+            OnPremisesDiscovered = $Metadata.OnPremisesDiscovered
+            ExchangeOnlineDiscovered = $Metadata.ExchangeOnlineDiscovered
+            Correlated = @($Records | Where-Object { $_.MatchMethod -and $_.MatchConfidence -ne 'Ambiguous' }).Count
+            Matching = @($Records | Where-Object ReconciliationStatus -eq 'Match').Count
+            WithDiscrepancies = @($Records | Where-Object ReconciliationStatus -eq 'Discrepancy').Count
+            RemediationAttempts = $Metadata.RemediationAttempts
+            RemediationEligible = @($Records | Where-Object RemediationEligible).Count
+            RemediationSuccesses = $Metadata.RemediationSuccesses
+            RemediationFailures = $Metadata.RemediationFailures
+        }
+        $scenarioCounts = @($Records | ForEach-Object { $_.DiscrepancyType } |
+            Group-Object | Sort-Object Name | ForEach-Object {
+                [pscustomobject]@{ Scenario = $_.Name; Count = $_.Count }
+            })
+        $recipientTypeCounts = @($Records | Group-Object RecipientType | Sort-Object Name | ForEach-Object {
+            [pscustomobject]@{ RecipientType = if ($_.Name) { $_.Name } else { 'Unknown' }; Count = $_.Count }
+        })
+        $syncStatusCounts = @($Records | Group-Object {
+            if ($null -eq $_.IsDirSynced) { 'Unknown' }
+            elseif ([bool]$_.IsDirSynced) { 'Synchronized' }
+            else { 'CloudOnly/NotSynchronized' }
+        } | Sort-Object Name | ForEach-Object {
+            [pscustomobject]@{ SynchronizationStatus = $_.Name; Count = $_.Count }
+        })
+        $sections = foreach ($scenario in @($Records.DiscrepancyType | ForEach-Object { $_ } | Sort-Object -Unique)) {
+            $scenarioRows = @($Records | Where-Object { $_.DiscrepancyType -contains $scenario } |
+                ForEach-Object { Get-HrrReportRow $_ })
+            if ($scenarioRows.Count -gt 0) {
+                "<h2>$([System.Net.WebUtility]::HtmlEncode($scenario)) ($($scenarioRows.Count))</h2>"
+                ($scenarioRows | ConvertTo-Html -Fragment)
+            }
+        }
+        $html = @"
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hybrid Recipient Reconciliation</title>
+<style>body{font-family:Segoe UI,Arial,sans-serif;margin:2rem;color:#222}table{border-collapse:collapse;width:100%;margin-bottom:2rem}th,td{border:1px solid #bbb;padding:.4rem;text-align:left;overflow-wrap:anywhere}th{background:#e8eef5}h1,h2{color:#174a75}</style>
+</head><body><h1>Hybrid Recipient Reconciliation</h1>
+<h2>Executive summary</h2>$($summary | ConvertTo-Html -Fragment)
+<h2>Counts by scenario</h2>$($scenarioCounts | ConvertTo-Html -Fragment)
+<h2>Counts by recipient type</h2>$($recipientTypeCounts | ConvertTo-Html -Fragment)
+<h2>Counts by synchronization status</h2>$($syncStatusCounts | ConvertTo-Html -Fragment)
+$($sections -join "`n")
+<footer>Execution $($Metadata.ExecutionId) — started $($summary.StartedAtUtc) — $($Metadata.Mode)</footer>
+</body></html>
+"@
+        $htmlPath = Join-Path $OutputPath "$base.html"
+        Set-Content -LiteralPath $htmlPath -Value $html -Encoding UTF8 -ErrorAction Stop
+        $files.Add($htmlPath)
+    }
+    return $files.ToArray()
+}

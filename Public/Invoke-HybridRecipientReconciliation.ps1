@@ -1,0 +1,578 @@
+function Test-HrrTypeExcluded {
+    param([AllowNull()][object]$Recipient,[string[]]$ExcludedTypes = @())
+    if ($null -eq $Recipient) { return $false }
+    return ($ExcludedTypes -contains $Recipient.RecipientType -or
+        $ExcludedTypes -contains $Recipient.RecipientTypeDetails)
+}
+
+function New-HrrOutputRecord {
+    param(
+        [AllowNull()][object]$OnPrem,
+        [AllowNull()][object]$Online,
+        [string[]]$Scenarios,
+        [string]$ErrorMessage
+    )
+    $correlation = [pscustomobject]@{
+        OnPrem = $OnPrem
+        Online = $Online
+        MatchMethod = $null
+        MatchConfidence = 'None'
+        IdentityConflict = $null
+        Scenario = $Scenarios
+    }
+    $record = Compare-HrrPair $correlation
+    if ($ErrorMessage) {
+        $record.ErrorMessage = $ErrorMessage
+    }
+    return $record
+}
+
+function Invoke-HybridRecipientReconciliation {
+    <#
+    .SYNOPSIS
+    Compares Exchange recipients and optionally performs explicitly authorized, guarded remediation.
+
+    .DESCRIPTION
+    Report mode is read-only and the default. WhatIf mode builds a proposed action plan without changes.
+    Remediate mode requires both a selected remediation switch and -ConfirmRemediation. Creation handlers
+    only enable Exchange recipients on an already-existing, uniquely matched AD object; no AD security
+    principal creation cmdlet is used by this module.
+
+    .EXAMPLE
+    Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode Report -ReportFormat Both
+
+    .EXAMPLE
+    Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode WhatIf `
+      -CreateMissingOnPremObjects -FixRemoteRoutingAddress -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+
+    .EXAMPLE
+    Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode Remediate `
+      -ConfirmRemediation -FixRemoteRoutingAddress -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
+    param(
+        [ValidateSet('Report', 'WhatIf', 'Remediate')]
+        [string]$Mode = 'Report',
+
+        [psobject]$Context,
+        [string]$Tenant,
+
+        [ValidateSet('Commercial', 'GCC', 'GCCHigh', 'DoD')]
+        [string]$CloudEnvironment = 'Commercial',
+
+        [ValidateSet('Certificate', 'ManagedIdentity', 'Interactive', 'DeviceCode')]
+        [string]$AuthenticationMethod = 'Interactive',
+
+        [string]$ApplicationId,
+        [string]$CertificateThumbprint,
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [string]$OnPremisesExchangeUri,
+
+        [ValidateSet('Negotiate', 'Kerberos', 'Basic')]
+        [string]$OnPremisesAuthentication = 'Negotiate',
+
+        [System.Management.Automation.PSCredential]$OnPremisesCredential,
+        [string]$DomainController,
+        [string]$SearchBase,
+
+        [string]$RemoteRoutingDomain,
+        [bool]$AutoDiscoverRemoteRoutingDomain = $true,
+
+        [string[]]$ExcludeOnPremisesDiscoveryType = @(),
+        [string[]]$ExcludeExchangeOnlineDiscoveryType = @(),
+        [string[]]$ExcludeComparisonType = @(),
+        [string[]]$ExcludeReportingType = @(),
+        [string[]]$ExcludeRemediationType = @(),
+        [string[]]$ExcludeObjectCreationType = @(),
+
+        [switch]$CreateMissingOnPremObjects,
+        [switch]$FixExchangeGuid,
+        [switch]$FixRemoteRoutingAddress,
+        [switch]$FixAll,
+        [switch]$ConfirmRemediation,
+
+        [ValidateSet('OnPremises', 'ExchangeOnline', 'Automatic')]
+        [string]$RemediationAuthority = 'OnPremises',
+
+        [ValidateSet('HTML', 'CSV', 'Both')]
+        [string]$ReportFormat = 'Both',
+        [string]$OutputPath = (Join-Path $PWD 'Reports'),
+        [switch]$SeparateScenarioCsv,
+        [bool]$IncludeTimestamp = $true,
+        [string]$LogPath = (Join-Path $PWD 'Logs/HybridRecipientReconciler.jsonl'),
+        [ValidateSet('Error', 'Warning', 'Information', 'Verbose')]
+        [string]$LogLevel = 'Information',
+        [string]$FailureNotificationScript
+    )
+
+    $actionsRequested = $FixAll -or $CreateMissingOnPremObjects -or $FixExchangeGuid -or $FixRemoteRoutingAddress
+    if ($Mode -eq 'Report' -and $actionsRequested) {
+        throw 'Report mode is read-only. Select WhatIf or Remediate to evaluate or perform requested actions.'
+    }
+    if ($Mode -eq 'Remediate' -and -not $actionsRequested) {
+        throw 'Remediate mode requires at least one of -CreateMissingOnPremObjects, -FixExchangeGuid, -FixRemoteRoutingAddress, or -FixAll.'
+    }
+    if ($Mode -eq 'Remediate' -and -not $ConfirmRemediation) {
+        throw 'Remediate mode requires explicit authorization with -ConfirmRemediation.'
+    }
+    if ($FailureNotificationScript -and -not (Test-Path -LiteralPath $FailureNotificationScript -PathType Leaf)) {
+        throw "Failure notification script '$FailureNotificationScript' does not exist."
+    }
+    if (($OnPremisesExchangeUri -or $Tenant) -and -not $Context) {
+        if (-not $Tenant) {
+            throw 'Tenant is required when the function must establish an Exchange Online connection.'
+        }
+    }
+
+    $effectiveCreate = [bool]($CreateMissingOnPremObjects -or $FixAll)
+    $effectiveGuid = [bool]($FixExchangeGuid -or $FixAll)
+    $effectiveRouting = [bool]($FixRemoteRoutingAddress -or $FixAll)
+    $executionId = [guid]::NewGuid().ToString()
+    $startedAt = [DateTime]::UtcNow
+    $notificationAttempted = $false
+    $ownedContext = $false
+    $connectionContext = $Context
+    $audit = [System.Collections.Generic.List[object]]::new()
+    $records = [System.Collections.Generic.List[object]]::new()
+    $onPrem = @()
+    $online = @()
+    $onPremError = $null
+    $onlineError = $null
+    $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'Unavailable'; Error = 'AD search not performed.' }
+    $metadata = [ordered]@{
+        ExecutionId = $executionId
+        StartedAt = $startedAt
+        Mode = $Mode
+        Tenant = if ($connectionContext) { $connectionContext.Tenant } else { $Tenant }
+        CloudEnvironment = if ($connectionContext) { $connectionContext.CloudEnvironment } else { $CloudEnvironment }
+        AuthenticationMethod = if ($connectionContext) { $connectionContext.AuthenticationMethod } else { $AuthenticationMethod }
+        OnPremisesDiscovered = 0
+        ExchangeOnlineDiscovered = 0
+        Compared = 0
+        Discrepancies = 0
+        RemediationAttempts = 0
+        RemediationSuccesses = 0
+        RemediationFailures = 0
+    }
+
+    try {
+        if (-not $connectionContext) {
+            if (-not $Tenant) {
+                throw 'Tenant is required unless an established -Context is supplied.'
+            }
+            $connectionContext = [pscustomobject]@{
+                Tenant = $metadata.Tenant
+                CloudEnvironment = $metadata.CloudEnvironment
+                AuthenticationMethod = $AuthenticationMethod
+                ApplicationId = $ApplicationId
+                CertificateThumbprint = $CertificateThumbprint
+                Certificate = $Certificate
+                OnPremisesExchangeUri = $OnPremisesExchangeUri
+                OnPremisesAuthentication = $OnPremisesAuthentication
+                OnPremisesCredential = $OnPremisesCredential
+                OnPremisesSession = $null
+                PreExistingExchangeOnlineConnectionIds = @()
+                ExchangeOnlineConnectionIds = @()
+                OwnedOnPremises = $false
+                OwnedExchangeOnline = $false
+                OnPremisesConnected = $false
+                ExchangeOnlineConnected = $false
+            }
+            Connect-HrrEnvironment -Configuration $connectionContext -Context $connectionContext
+            $ownedContext = $true
+        }
+
+        try {
+            $onPrem = @(Get-HrrRecipientInventory -Side OnPremises -ExcludedTypes $ExcludeOnPremisesDiscoveryType)
+        } catch {
+            $onPremError = $_.Exception.Message
+        }
+        try {
+            $online = @(Get-HrrRecipientInventory -Side ExchangeOnline -ExcludedTypes $ExcludeExchangeOnlineDiscoveryType)
+        } catch {
+            $onlineError = $_.Exception.Message
+        }
+        $metadata.OnPremisesDiscovered = $onPrem.Count
+        $metadata.ExchangeOnlineDiscovered = $online.Count
+        $compareOnPrem = @($onPrem | Where-Object { -not (Test-HrrTypeExcluded $_ $ExcludeComparisonType) })
+        $compareOnline = @($online | Where-Object { -not (Test-HrrTypeExcluded $_ $ExcludeComparisonType) })
+        $correlations = @(Get-HrrCorrelations -OnPrem $compareOnPrem -Online $compareOnline)
+        foreach ($correlation in $correlations) {
+            $record = Compare-HrrPair $correlation
+            if ((Test-HrrTypeExcluded $(if ($record.Online) { $record.Online } else { $record.OnPrem }) $ExcludeComparisonType)) {
+                Add-HrrRecordScenario $record 'ExcludedFromComparison'
+            }
+            $knownTypes = @(
+                'UserMailbox', 'SharedMailbox', 'RoomMailbox', 'EquipmentMailbox',
+                'RemoteUserMailbox', 'RemoteSharedMailbox', 'RemoteRoomMailbox',
+                'RemoteEquipmentMailbox', 'MailUser', 'GuestMailUser', 'MailContact',
+                'MailUniversalDistributionGroup', 'MailUniversalSecurityGroup',
+                'MailNonUniversalGroup', 'DistributionGroup', 'DynamicDistributionGroup',
+                'GroupMailbox', 'PublicFolder'
+            )
+            $typeToCheck = if ($record.Online) { $record.Online } else { $record.OnPrem }
+            if ($typeToCheck -and $typeToCheck.RecipientTypeDetails -notin $knownTypes) {
+                Add-HrrRecordScenario $record 'UnsupportedRecipientType'
+            }
+            $records.Add($record)
+        }
+        foreach ($excludedRecipient in @($onPrem | Where-Object { Test-HrrTypeExcluded $_ $ExcludeComparisonType })) {
+            $records.Add((New-HrrOutputRecord -OnPrem $excludedRecipient -Scenarios @('ExcludedRecipientType', 'ExcludedFromComparison')))
+        }
+        foreach ($excludedRecipient in @($online | Where-Object { Test-HrrTypeExcluded $_ $ExcludeComparisonType })) {
+            $records.Add((New-HrrOutputRecord -Online $excludedRecipient -Scenarios @('ExcludedRecipientType', 'ExcludedFromComparison')))
+        }
+
+        if ($onPremError) {
+            $records.Add((New-HrrOutputRecord -Scenarios @('InsufficientPermissionsOrRetrievalError') -ErrorMessage "On-premises: $onPremError"))
+        }
+        if ($onlineError) {
+            $records.Add((New-HrrOutputRecord -Scenarios @('InsufficientPermissionsOrRetrievalError') -ErrorMessage "Exchange Online: $onlineError"))
+        }
+
+        $onlineOnly = @($records | Where-Object { $_.Online -and -not $_.OnPrem })
+        if ($onlineOnly.Count -gt 0) {
+            try {
+                $directory = Get-HrrDirectoryInventory -Online @($onlineOnly.Online) `
+                    -DomainController $DomainController -SearchBase $SearchBase
+            } catch {
+                $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ActiveDirectory'; Error = $_.Exception.Message }
+            }
+        } else {
+            $directory = [pscustomobject]@{ Available = $true; Objects = @(); Source = 'NotRequired'; Error = $null }
+        }
+
+        foreach ($record in $records) {
+            if ($record.DiscrepancyType -contains 'ExcludedFromComparison') {
+                continue
+            }
+            if ($record.Online -and -not $record.OnPrem) {
+                $routing = if ($AutoDiscoverRemoteRoutingDomain) {
+                    Get-HrrRoutingDomain -Online $record.Online -ConfiguredDomain $RemoteRoutingDomain
+                } elseif ($RemoteRoutingDomain) {
+                    Get-HrrRoutingDomain -Online $record.Online -ConfiguredDomain $RemoteRoutingDomain
+                } else {
+                    [pscustomobject]@{ Domain = $null; Error = 'Auto discovery is disabled and no RemoteRoutingDomain was supplied.' }
+                }
+                $record.RemoteRoutingDomain = $routing.Domain
+                if ($routing.Error -and (Get-HrrProvisioningHandler $record.Online).Cmdlet -eq 'Enable-RemoteMailbox') {
+                    $record.ErrorMessage = $routing.Error
+                }
+                Get-HrrProvisioningAssessment -Record $record -DirectoryInventory $directory `
+                    -OnPremRecipients $onPrem -RemoteRoutingDomain $routing.Domain `
+                    -ExcludedTypes @($ExcludeRemediationType + $ExcludeObjectCreationType)
+                if ((Test-HrrTypeExcluded $record.Online $ExcludeObjectCreationType) -or
+                    (Test-HrrTypeExcluded $record.Online $ExcludeRemediationType)) {
+                    $record.RemediationEligible = $false
+                    $record.RemediationChecks = @($record.RemediationChecks + 'Recipient type is excluded from remediation.')
+                    $record.RemediationStatus = 'SkippedExcludedType'
+                    Add-HrrRecordScenario $record 'ExcludedRecipientType'
+                }
+                if ($effectiveCreate -and $record.RemediationEligible) {
+                    $route = if ($record.RemoteRoutingDomain) { "$($record.Online.Alias)@$($record.RemoteRoutingDomain)" } else { $null }
+                    $changes = [pscustomobject]@{
+                        ExistingADObject = $record.AdObjectIdentity
+                        ExchangeCmdlet = $record.RecommendedExchangeAction
+                        RecipientType = $record.Online.RecipientTypeDetails
+                        Alias = $record.Online.Alias
+                        PrimarySmtpAddress = $record.Online.PrimarySmtpAddress
+                        RemoteRoutingAddress = $route
+                        ExchangeGuid = $record.Online.ExchangeGuid
+                    }
+                    Add-HrrPlannedAction -Record $record -Type 'CreateExistingAdRecipient' `
+                        -Description "Create Exchange recipient on existing AD object using $($record.RecommendedExchangeAction)" `
+                        -Changes $changes
+                }
+                continue
+            }
+
+            if (-not $record.Online -or -not $record.OnPrem) { continue }
+            if (Test-HrrTypeExcluded $record.Online $ExcludeRemediationType) {
+                $record.RemediationStatus = 'SkippedExcludedType'
+                $record.RemediationChecks = @($record.RemediationChecks + 'Recipient type is excluded from remediation.')
+                Add-HrrRecordScenario $record 'ExcludedRecipientType'
+                continue
+            }
+            if ($record.MatchConfidence -notin @('High', 'Medium')) {
+                if ($effectiveGuid -or $effectiveRouting) {
+                    $record.RemediationStatus = 'SkippedLowConfidenceCorrelation'
+                    $record.ErrorMessage = 'A high- or medium-confidence unique correlation is required before modifying the on-premises recipient.'
+                }
+                continue
+            }
+            if ($effectiveRouting) {
+                $routing = Get-HrrRoutingDomain -Online $record.Online -ConfiguredDomain $RemoteRoutingDomain
+                $record.RemoteRoutingDomain = $routing.Domain
+                $expected = if ($routing.Domain -and $record.OnPrem.Alias) { "$($record.OnPrem.Alias)@$($routing.Domain)".ToLowerInvariant() } else { $null }
+                if ($expected -and $record.OnPrem.RemoteRoutingAddress -ne $expected) {
+                    if ($record.OnPrem.RecipientTypeDetails -notmatch '^(?i)Remote.*Mailbox$') {
+                        $record.RemediationStatus = 'SkippedUnsupportedOnPremRecipient'
+                        $record.ErrorMessage = 'Remote routing repair requires a remote mailbox recipient; no other recipient type is modified.'
+                    } else {
+                        $routeConflicts = @($onPrem | Where-Object {
+                            $_.RemoteRoutingAddress -eq $expected -and
+                            $_.DistinguishedName -ne $record.OnPrem.DistinguishedName
+                        })
+                        if ($routeConflicts.Count -gt 0) {
+                            $record.RemediationStatus = 'SkippedConflictingRoutingAddress'
+                            $record.ErrorMessage = 'Another on-premises recipient already uses the proposed remote routing address.'
+                        } else {
+                            Add-HrrPlannedAction -Record $record -Type 'FixRemoteRoutingAddress' `
+                                -Description "Set-RemoteMailbox RemoteRoutingAddress to $expected" `
+                                -Changes ([pscustomobject]@{
+                                    Attribute = 'RemoteRoutingAddress'
+                                    Before = $record.OnPrem.RemoteRoutingAddress
+                                    After = $expected
+                                })
+                        }
+                    }
+                } elseif (-not $expected -and $routing.Error) {
+                    $record.RemediationStatus = 'SkippedUnresolvedRoutingDomain'
+                    $record.ErrorMessage = $routing.Error
+                }
+            }
+            if ($effectiveGuid -and $record.OnPrem.ExchangeGuid -ne $record.Online.ExchangeGuid) {
+                $onlineGuid = ConvertTo-HrrGuid $record.Online.ExchangeGuid
+                if ($record.OnPrem.RecipientTypeDetails -notmatch '^(?i)Remote.*Mailbox$') {
+                    $record.RemediationStatus = 'SkippedUnsupportedOnPremRecipient'
+                    $record.ErrorMessage = 'Exchange GUID repair requires a remote mailbox recipient.'
+                } elseif ($onlineGuid -and $onlineGuid -notlike 'INVALID:*') {
+                    if ($RemediationAuthority -eq 'ExchangeOnline') {
+                        if ($record.Online.IsDirSynced -eq $false) {
+                            $guidConflicts = @($onPrem | Where-Object {
+                                $_.ExchangeGuid -eq $onlineGuid -and
+                                $_.DistinguishedName -ne $record.OnPrem.DistinguishedName
+                            })
+                            if ($guidConflicts.Count -gt 0) {
+                                $record.RemediationStatus = 'SkippedConflictingExchangeGuid'
+                                $record.ErrorMessage = 'Another on-premises recipient already uses the selected Exchange Online GUID.'
+                            } else {
+                                Add-HrrPlannedAction -Record $record -Type 'FixExchangeGuid' `
+                                    -Description 'Set on-premises RemoteMailbox ExchangeGuid from selected Exchange Online authority' `
+                                    -Changes ([pscustomobject]@{
+                                        Attribute = 'ExchangeGuid'
+                                        Before = $record.OnPrem.ExchangeGuid
+                                        After = $onlineGuid
+                                    })
+                            }
+                        } else {
+                            $record.RemediationStatus = 'SkippedSynchronizationSafeguard'
+                            $record.ErrorMessage = 'Exchange Online reports the object synchronized or synchronization state is unknown; do not override the on-premises source of authority.'
+                        }
+                    } else {
+                        $record.RemediationStatus = 'SkippedAuthorityRequiresReview'
+                        $record.ErrorMessage = 'Selected authority does not authorize an Exchange Online-side Exchange GUID write; no supported cloud-side write is performed.'
+                    }
+                } else {
+                    $record.RemediationStatus = 'SkippedInvalidOnlineExchangeGuid'
+                    $record.ErrorMessage = 'Exchange Online Exchange GUID is missing or invalid; it cannot be selected as the authoritative value.'
+                }
+            }
+        }
+
+        foreach ($record in $records) {
+            foreach ($plannedAction in @($record.PlannedActions)) {
+                if ($Mode -eq 'WhatIf') {
+                    $record.RemediationStatus = 'WouldRemediate'
+                    continue
+                }
+                if ($Mode -ne 'Remediate') { continue }
+
+                $metadata.RemediationAttempts++
+                $target = if ($record.AdObjectIdentity) { $record.AdObjectIdentity } elseif ($record.OnPrem) { $record.OnPrem.DistinguishedName } else { $record.PrimarySmtpAddress }
+                if (-not $PSCmdlet.ShouldProcess($target, $plannedAction.Description)) {
+                    $record.RemediationStatus = 'WhatIfOrDeclined'
+                    continue
+                }
+                try {
+                    $operation = switch ($plannedAction.Type) {
+                        'CreateExistingAdRecipient' {
+                            Invoke-HrrCreateExistingAdRecipient -Record $record `
+                                -RemoteRoutingDomain ([string]$record.RemoteRoutingDomain) -OperationId $executionId
+                        }
+                        'FixExchangeGuid' {
+                            Invoke-HrrRepairExchangeGuid -Record $record -ExecutionId $executionId -Authority $RemediationAuthority
+                        }
+                        'FixRemoteRoutingAddress' {
+                            Invoke-HrrRepairRemoteRoutingAddress -Record $record `
+                                -RemoteRoutingDomain $record.RemoteRoutingDomain -ExecutionId $executionId
+                        }
+                        default { throw "No safe handler exists for planned action '$($plannedAction.Type)'." }
+                    }
+                    $audit.Add($operation)
+                    $metadata.RemediationSuccesses++
+                    if ($plannedAction.Type -ne 'CreateExistingAdRecipient') {
+                        $record.RemediationStatus = 'Success'
+                    }
+                } catch {
+                    $record.RemediationStatus = 'Failed'
+                    $record.ErrorMessage = $_.Exception.Message
+                    if ($plannedAction.Type -eq 'CreateExistingAdRecipient') {
+                        $record.AdProvisioningStatus = 'ExchangeRecipientCreationFailed'
+                        Add-HrrRecordScenario $record 'ExchangeRecipientCreationFailed'
+                    }
+                    $audit.Add([pscustomobject]@{
+                        ExecutionId = $executionId
+                        Timestamp = [DateTime]::UtcNow.ToString('o')
+                        Action = $plannedAction.Description
+                        Identity = $target
+                        Before = $plannedAction.Changes
+                        After = $null
+                        Status = 'Failure'
+                        Error = $_.Exception.Message
+                    })
+                    $metadata.RemediationFailures++
+                }
+            }
+        }
+
+        $metadata.Compared = $records.Count
+        $metadata.Discrepancies = @($records | Where-Object ReconciliationStatus -eq 'Discrepancy').Count
+        $retrievalErrorCount = @(@($onPremError, $onlineError) | Where-Object { $_ }).Count
+        $adLookupFailureCount = @($records | Where-Object { $_.DiscrepancyType -contains 'ADLookupUnavailable' }).Count
+        $summaryLevel = if ($metadata.RemediationFailures -gt 0) { 'Error' } elseif ($retrievalErrorCount -gt 0 -or $adLookupFailureCount -gt 0) { 'Warning' } else { 'Information' }
+        if ($LogPath) {
+            if (Test-HrrLogLevel -ConfiguredLevel $LogLevel -EventLevel $summaryLevel) {
+                Write-HrrJsonLog -Path $LogPath -Event ([pscustomobject]@{
+                    Level = $summaryLevel
+                    ExecutionId = $executionId
+                    Timestamp = [DateTime]::UtcNow.ToString('o')
+                    EventType = 'ExecutionSummary'
+                    Mode = $Mode
+                    Tenant = $metadata.Tenant
+                    CloudEnvironment = $metadata.CloudEnvironment
+                    AuthenticationMethod = $metadata.AuthenticationMethod
+                    OnPremisesConnected = $connectionContext.OnPremisesConnected
+                    ExchangeOnlineConnected = $connectionContext.ExchangeOnlineConnected
+                    OnPremisesEndpoint = $connectionContext.OnPremisesExchangeUri
+                    DirectoryLookupSource = $directory.Source
+                    OnPremisesDiscovered = $onPrem.Count
+                    ExchangeOnlineDiscovered = $online.Count
+                    Compared = $metadata.Compared
+                    Discrepancies = $metadata.Discrepancies
+                    RemediationAttempts = $metadata.RemediationAttempts
+                    RemediationSuccesses = $metadata.RemediationSuccesses
+                    RemediationFailures = $metadata.RemediationFailures
+                    RetrievalErrors = @($onPremError, $onlineError) | Where-Object { $_ }
+                    Operations = $audit.ToArray()
+                })
+            }
+            foreach ($record in $records) {
+                $eventLevel = if ($record.RemediationStatus -eq 'Failed') { 'Error' } elseif ($record.ReconciliationStatus -eq 'Discrepancy') { 'Warning' } else { 'Information' }
+                if (-not (Test-HrrLogLevel -ConfiguredLevel $LogLevel -EventLevel $eventLevel)) { continue }
+                $row = Get-HrrReportRow $record
+                Write-HrrJsonLog -Path $LogPath -Event ([pscustomobject]@{
+                    Level = $eventLevel
+                    ExecutionId = $executionId
+                    Timestamp = [DateTime]::UtcNow.ToString('o')
+                    EventType = 'ObjectCompared'
+                    Object = [pscustomobject]@{
+                        PrimarySmtpAddress = $row.PrimarySmtpAddress
+                        RecipientType = $row.RecipientType
+                        MatchMethod = $row.MatchMethod
+                        MatchConfidence = $row.MatchConfidence
+                        ReconciliationStatus = $row.ReconciliationStatus
+                        DiscrepancyType = $row.DiscrepancyType
+                        RemediationStatus = $row.RemediationStatus
+                    }
+                })
+                if (Test-HrrLogLevel -ConfiguredLevel $LogLevel -EventLevel 'Verbose') {
+                    Write-HrrJsonLog -Path $LogPath -Event ([pscustomobject]@{
+                        Level = 'Verbose'
+                        ExecutionId = $executionId
+                        Timestamp = [DateTime]::UtcNow.ToString('o')
+                        EventType = 'ObjectDetails'
+                        Object = $row
+                    })
+                }
+            }
+            foreach ($operation in $audit) {
+                $eventLevel = if ($operation.Status -eq 'Failure') { 'Error' } else { 'Information' }
+                if (Test-HrrLogLevel -ConfiguredLevel $LogLevel -EventLevel $eventLevel) {
+                    Write-HrrJsonLog -Path $LogPath -Event ([pscustomobject]@{
+                        Level = $eventLevel
+                        ExecutionId = $executionId
+                        Timestamp = [DateTime]::UtcNow.ToString('o')
+                        EventType = 'RemediationOperation'
+                        Operation = $operation
+                    })
+                }
+            }
+        }
+
+        $reportRecords = @($records | Where-Object {
+            -not (Test-HrrTypeExcluded $(if ($_.Online) { $_.Online } else { $_.OnPrem }) $ExcludeReportingType)
+        })
+        $reportFiles = Export-HrrReports -Records $reportRecords -Metadata ([pscustomobject]$metadata) `
+            -OutputPath $OutputPath -Format $ReportFormat -SeparateScenarioCsv:$SeparateScenarioCsv `
+            -IncludeTimestamp:$IncludeTimestamp
+        if ($FailureNotificationScript -and
+            ($metadata.RemediationFailures -gt 0 -or $retrievalErrorCount -gt 0 -or $adLookupFailureCount -gt 0)) {
+            $notification = [pscustomobject]@{
+                ExecutionId = $executionId
+                Mode = $Mode
+                Status = 'CompletedWithErrors'
+                RemediationFailures = $metadata.RemediationFailures
+                RetrievalErrorCount = $retrievalErrorCount
+                ADLookupFailureCount = $adLookupFailureCount
+                ReportFiles = $reportFiles
+            }
+            $notificationAttempted = $true
+            & $FailureNotificationScript -ExecutionSummary $notification | Out-Null
+        }
+
+        [pscustomobject]@{
+            ExecutionId = $executionId
+            Mode = $Mode
+            StartedAt = $startedAt
+            OnPremisesDiscovered = $onPrem.Count
+            ExchangeOnlineDiscovered = $online.Count
+            Correlated = @($records | Where-Object { $_.MatchMethod -and $_.MatchConfidence -ne 'Ambiguous' }).Count
+            Matching = @($records | Where-Object ReconciliationStatus -eq 'Match').Count
+            Discrepancies = $metadata.Discrepancies
+            RemediationAttempts = $metadata.RemediationAttempts
+            RemediationSuccesses = $metadata.RemediationSuccesses
+            RemediationFailures = $metadata.RemediationFailures
+            RetrievalErrorCount = $retrievalErrorCount
+            DirectoryLookupAvailable = $directory.Available
+            DirectoryLookupSource = $directory.Source
+            Records = $records.ToArray()
+            Audit = $audit.ToArray()
+            ReportFiles = $reportFiles
+        }
+    } catch {
+        $executionFailure = $_.Exception.Message
+        if ($LogPath) {
+            try {
+                Write-HrrJsonLog -Path $LogPath -Event ([pscustomobject]@{
+                    ExecutionId = $executionId
+                    Timestamp = [DateTime]::UtcNow.ToString('o')
+                    EventType = 'ExecutionFailure'
+                    Mode = $Mode
+                    Message = $_.Exception.Message
+                })
+            } catch {
+                throw "Execution failed: $executionFailure; audit logging failed: $($_.Exception.Message)"
+            }
+        }
+        if ($FailureNotificationScript -and -not $notificationAttempted) {
+            $notificationAttempted = $true
+            try {
+                & $FailureNotificationScript -ExecutionSummary ([pscustomobject]@{
+                    ExecutionId = $executionId
+                    Mode = $Mode
+                    Status = 'ExecutionFailed'
+                    ErrorMessage = $executionFailure
+                    ReportFiles = @()
+                }) | Out-Null
+            } catch {
+                throw "Execution failed: $executionFailure; failure notification script failed: $($_.Exception.Message)"
+            }
+        }
+        throw
+    } finally {
+        if ($ownedContext) {
+            Disconnect-HrrEnvironment -Context $connectionContext
+        }
+    }
+}

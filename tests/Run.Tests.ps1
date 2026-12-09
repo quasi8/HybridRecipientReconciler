@@ -1,0 +1,336 @@
+$ErrorActionPreference = 'Stop'
+$modulePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'HybridRecipientReconciler.psd1'
+Import-Module $modulePath -Force
+$module = Get-Module HybridRecipientReconciler
+
+function Assert-Equal {
+    param([object]$Actual,[object]$Expected,[string]$Message)
+    if ($Actual -ne $Expected) {
+        throw "$Message (expected '$Expected'; got '$Actual')."
+    }
+}
+
+& $module {
+    function New-TestRecipient {
+        param(
+            [string]$Side,
+            [string]$ExternalId,
+            [string]$Smtp,
+            [string]$Alias,
+            [string]$Guid,
+            [string]$Details = 'UserMailbox',
+            [string]$DisplayName = 'Alex Example'
+        )
+        $raw = [pscustomobject]@{
+            ExternalDirectoryObjectId = $ExternalId
+            PrimarySmtpAddress = $Smtp
+            Alias = $Alias
+            ExchangeGuid = $Guid
+            RecipientTypeDetails = $Details
+            RecipientType = 'UserMailbox'
+            DisplayName = $DisplayName
+        }
+        ConvertTo-HrrSnapshot -Recipient $raw -Side $Side
+    }
+
+    $local = New-TestRecipient OnPremises 'local-id' 'alex@example.com' 'alex' '11111111-1111-1111-1111-111111111111' 'RemoteUserMailbox'
+    $cloud = New-TestRecipient ExchangeOnline 'cloud-id' 'ALEX@EXAMPLE.COM' 'ALEX' '11111111-1111-1111-1111-111111111111'
+    $result = @(Get-HrrCorrelations -OnPrem @($local) -Online @($cloud))
+    Assert-Equal $result.Count 2 'Conflicting strong identities must not correlate on SMTP'
+    Assert-Equal $result[0].IdentityConflict 'ExternalDirectoryObjectId' 'Strong identity conflict must be retained'
+
+    $local = New-TestRecipient OnPremises 'same-id' 'alex@example.com' 'alex' '11111111-1111-1111-1111-111111111111' 'RemoteUserMailbox'
+    $cloud = New-TestRecipient ExchangeOnline 'same-id' 'ALEX@EXAMPLE.COM' 'ALEX' '11111111-1111-1111-1111-111111111111'
+    $result = @(Get-HrrCorrelations -OnPrem @($local) -Online @($cloud))
+    Assert-Equal $result[0].MatchMethod 'ExternalDirectoryObjectId' 'Correlation must prefer ExternalDirectoryObjectId'
+
+    $duplicate = New-TestRecipient OnPremises 'same-id' 'alex@example.com' 'alex' '11111111-1111-1111-1111-111111111111' 'RemoteUserMailbox'
+    $result = @(Get-HrrCorrelations -OnPrem @($local, $duplicate) -Online @($cloud))
+    Assert-Equal $result[0].MatchConfidence 'Ambiguous' 'Duplicate strong identifiers must be ambiguous'
+
+    $differentName = New-TestRecipient ExchangeOnline 'cloud-other' 'nobody@example.com' 'nobody' '22222222-2222-2222-2222-222222222222' 'UserMailbox' 'Alex Example'
+    $result = @(Get-HrrCorrelations -OnPrem @($local) -Online @($differentName))
+    Assert-Equal $result[0].MatchConfidence 'None' 'Display name alone must never correlate'
+
+    $badGuid = New-TestRecipient ExchangeOnline 'guid-test' 'guid@example.com' 'guid' 'not-a-guid'
+    $snapshot = ConvertTo-HrrSnapshot -Recipient $badGuid.Raw -Side ExchangeOnline
+    Assert-Equal $snapshot.ExchangeGuid 'INVALID:not-a-guid' 'Malformed GUID must be preserved as invalid'
+
+    $route = Get-HrrRoutingDomain -Online $cloud -ConfiguredDomain 'tenant.mail.onmicrosoft.com'
+    Assert-Equal $route.Domain 'tenant.mail.onmicrosoft.com' 'Explicit routing domain must be accepted'
+    $badRoute = Get-HrrRoutingDomain -Online $cloud -ConfiguredDomain 'bad domain'
+    Assert-Equal ($null -eq $badRoute.Domain) $true 'Invalid routing domain must be rejected'
+
+    $routingRaw = [pscustomobject]@{
+        Alias = 'route-user'
+        PrimarySmtpAddress = 'route-user@example.com'
+        RecipientTypeDetails = 'UserMailbox'
+        EmailAddresses = @('SMTP:route-user@example.com', 'smtp:route-user@tenant.mail.onmicrosoft.com')
+    }
+    $routingSnapshot = ConvertTo-HrrSnapshot -Recipient $routingRaw -Side ExchangeOnline
+    $autoRoute = Get-HrrRoutingDomain -Online $routingSnapshot -ConfiguredDomain $null
+    Assert-Equal $autoRoute.Domain 'tenant.mail.onmicrosoft.com' 'Auto discovery must normalize SMTP proxy prefixes'
+
+    function Enable-RemoteMailbox {
+        [CmdletBinding()]
+        param([string]$Identity,[string]$RemoteRoutingAddress,[string]$Alias,[switch]$Shared,[switch]$Room,[switch]$Equipment)
+    }
+    function Set-RemoteMailbox {
+        [CmdletBinding()]
+        param([string]$Identity,[string]$Alias,[string]$PrimarySmtpAddress,[string[]]$EmailAddresses,
+            [string]$RemoteRoutingAddress,[guid]$ExchangeGuid)
+    }
+
+    $onlineForProvisioning = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        ExternalDirectoryObjectId = 'cloud-uid'
+        PrimarySmtpAddress = 'alex@example.com'
+        UserPrincipalName = 'alex@example.com'
+        Alias = 'alex'
+        ExchangeGuid = '33333333-3333-3333-3333-333333333333'
+        RecipientTypeDetails = 'UserMailbox'
+        RecipientType = 'UserMailbox'
+        EmailAddresses = @('SMTP:alex@example.com', 'smtp:alex@tenant.mail.onmicrosoft.com')
+    }) -Side ExchangeOnline
+    $record = Compare-HrrPair ([pscustomobject]@{
+        OnPrem = $null; Online = $onlineForProvisioning; MatchMethod = $null
+        MatchConfidence = 'None'; IdentityConflict = $null; Scenario = @('OnlyInExchangeOnline')
+    })
+    $adUser = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=Alex,OU=Users,DC=example,DC=com'
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        mail = 'alex@example.com'
+        userPrincipalName = 'alex@example.com'
+        mailNickname = 'alex'
+        proxyAddresses = @('SMTP:alex@example.com')
+    }) -Side OnPremises
+    $inventory = [pscustomobject]@{ Available = $true; Objects = @($adUser); Source = 'Test'; Error = $null }
+    Get-HrrProvisioningAssessment -Record $record -DirectoryInventory $inventory `
+        -OnPremRecipients @() -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com'
+    Assert-Equal $record.AdProvisioningStatus 'ExistingADAccountEligibleForExchangeRecipientProvisioning' `
+        'Suitable existing AD user should be eligible for recipient enablement'
+    Assert-Equal $record.AdObjectStatus 'ExistingADAccountWithoutExchangeRecipient' `
+        'Existing AD object classification must be reported separately'
+
+    $missingRecord = Compare-HrrPair ([pscustomobject]@{
+        OnPrem = $null; Online = $onlineForProvisioning; MatchMethod = $null
+        MatchConfidence = 'None'; IdentityConflict = $null; Scenario = @('OnlyInExchangeOnline')
+    })
+    Get-HrrProvisioningAssessment -Record $missingRecord `
+        -DirectoryInventory ([pscustomobject]@{ Available = $true; Objects = @(); Source = 'ActiveDirectoryModule'; Error = $null }) `
+        -OnPremRecipients @() -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com'
+    Assert-Equal $missingRecord.AdProvisioningStatus 'NoCorrespondingADAccountFound' `
+        'A completed AD search with no match must report manual provisioning'
+
+    Add-HrrPlannedAction -Record $record -Type 'First' -Description 'first' -Changes ([pscustomobject]@{ Value = 1 })
+    Add-HrrPlannedAction -Record $record -Type 'Second' -Description 'second' -Changes ([pscustomobject]@{ Value = 2 })
+    Assert-Equal $record.PlannedActions.Count 2 'Multiple eligible actions must not overwrite one another'
+
+    $testOutput = Join-Path ([IO.Path]::GetTempPath()) ('HybridRecipientReconciler_' + [guid]::NewGuid().ToString('N'))
+    try {
+        $metadata = [pscustomobject]@{
+            ExecutionId = 'offline-test'
+            StartedAt = [DateTime]::UtcNow
+            Mode = 'WhatIf'
+            OnPremisesDiscovered = 1
+            ExchangeOnlineDiscovered = 1
+            RemediationAttempts = 0
+            RemediationSuccesses = 0
+            RemediationFailures = 0
+        }
+        $reportFiles = Export-HrrReports -Records @($record) -Metadata $metadata -OutputPath $testOutput `
+            -Format Both -SeparateScenarioCsv -IncludeTimestamp:$false
+        Assert-Equal (@($reportFiles | Where-Object { $_ -like '*.csv' }).Count -gt 1) $true `
+            'CSV export must include a consolidated file and scenario CSV'
+        $csv = Import-Csv -LiteralPath (Join-Path $testOutput 'HybridRecipientReconciliation.csv')
+        Assert-Equal $csv[0].ExecutionId 'offline-test' 'CSV must contain execution metadata'
+        Assert-Equal ([bool]$csv[0].PSObject.Properties['ProposedChanges']) $true `
+            'CSV must include proposed changes in the report schema'
+        $html = Get-Content -LiteralPath (Join-Path $testOutput 'HybridRecipientReconciliation.html') -Raw
+        Assert-Equal ($html.Contains('Counts by recipient type') -and $html.Contains('Counts by synchronization status')) $true `
+            'HTML must include recipient and synchronization summary sections'
+
+        $emptyOutput = Join-Path $testOutput 'empty'
+        Export-HrrReports -Records @() -Metadata $metadata -OutputPath $emptyOutput `
+            -Format CSV -IncludeTimestamp:$false | Out-Null
+        $emptyHeader = Get-Content -LiteralPath (Join-Path $emptyOutput 'HybridRecipientReconciliation.csv') -Raw
+        Assert-Equal ($emptyHeader.Contains('"ProposedChanges"')) $true `
+            'Empty CSV reports must retain the complete report schema'
+    } finally {
+        if (Test-Path -LiteralPath $testOutput) {
+            Remove-Item -LiteralPath $testOutput -Recurse -Force
+        }
+    }
+
+    $matchedOnPrem = [pscustomobject]@{
+        ExternalDirectoryObjectId = 'matched-id'
+        DisplayName = 'Matched Sample'
+        Alias = 'matched'
+        PrimarySmtpAddress = 'matched@example.com'
+        UserPrincipalName = 'matched@example.com'
+        RecipientType = 'UserMailbox'
+        RecipientTypeDetails = 'RemoteUserMailbox'
+        ExchangeGuid = '44444444-4444-4444-4444-444444444444'
+        RemoteRoutingAddress = 'matched@tenant.mail.onmicrosoft.com'
+        EmailAddresses = @('SMTP:matched@example.com', 'smtp:matched@tenant.mail.onmicrosoft.com')
+    }
+    $matchedOnline = [pscustomobject]@{
+        ExternalDirectoryObjectId = 'matched-id'
+        DisplayName = 'Matched Sample'
+        Alias = 'matched'
+        PrimarySmtpAddress = 'matched@example.com'
+        UserPrincipalName = 'matched@example.com'
+        RecipientType = 'UserMailbox'
+        RecipientTypeDetails = 'UserMailbox'
+        ExchangeGuid = '44444444-4444-4444-4444-444444444444'
+        IsDirSynced = $true
+        EmailAddresses = @('SMTP:matched@example.com', 'smtp:matched@tenant.mail.onmicrosoft.com')
+    }
+    $script:HrrMockOnPrem = @($matchedOnPrem)
+    $script:HrrMockOnline = @($matchedOnline)
+    $script:HrrMockOnlineFailure = $false
+    $script:HrrMockAdUser = [pscustomobject]@{
+        DistinguishedName = 'CN=Alex,OU=Users,DC=example,DC=com'
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        mail = 'alex@example.com'
+        userPrincipalName = 'alex@example.com'
+        mailNickname = 'alex'
+        proxyAddresses = @('SMTP:alex@example.com')
+    }
+    function Get-Recipient {
+        [CmdletBinding()]
+        param([string]$ResultSize,[string]$Identity)
+        if ($Identity) {
+            return @($script:HrrMockOnPrem | Where-Object { $_.DistinguishedName -eq $Identity })
+        }
+        return $script:HrrMockOnPrem
+    }
+    function Get-EXORecipient {
+        [CmdletBinding()]
+        param([string]$ResultSize,[string[]]$Properties)
+        if ($script:HrrMockOnlineFailure) { throw 'Mock Exchange Online retrieval failure.' }
+        return $script:HrrMockOnline
+    }
+    function Get-User {
+        [CmdletBinding()]
+        param([string]$ResultSize)
+        return $script:HrrMockAdUser
+    }
+    function Get-Group {
+        [CmdletBinding()]
+        param([string]$ResultSize)
+        return @()
+    }
+    $context = [pscustomobject]@{
+        Tenant = 'example.onmicrosoft.com'
+        CloudEnvironment = 'Commercial'
+        AuthenticationMethod = 'Interactive'
+        OnPremisesExchangeUri = $null
+        OnPremisesConnected = $true
+        ExchangeOnlineConnected = $true
+    }
+    $integrationOutput = Join-Path ([IO.Path]::GetTempPath()) ('HybridRecipientReconciler_Integration_' + [guid]::NewGuid().ToString('N'))
+    try {
+        $integrationResult = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+            -ReportFormat Both -OutputPath $integrationOutput -IncludeTimestamp:$false `
+            -LogPath (Join-Path $integrationOutput 'audit.jsonl')
+        Assert-Equal $integrationResult.Matching 1 'Public report flow must correlate matched recipients'
+        Assert-Equal $integrationResult.RetrievalErrorCount 0 'Public report flow must retain successful retrieval status'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $integrationOutput 'HybridRecipientReconciliation.html')) $true `
+            'Public report flow must generate the HTML deliverable'
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $integrationOutput 'audit.jsonl')) $true `
+            'Public report flow must create structured audit events'
+
+        $excludedResult = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+            -ExcludeComparisonType UserMailbox -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'excluded') `
+            -LogPath ''
+        Assert-Equal $excludedResult.Matching 0 'Comparison exclusions must not be treated as matching objects'
+        Assert-Equal ($excludedResult.Records[0].DiscrepancyType -contains 'ExcludedFromComparison') $true `
+            'Comparison-excluded objects must remain reportable'
+
+        $script:HrrMockOnPrem = @()
+        $script:HrrMockOnline = @($onlineForProvisioning.Raw)
+        $previewPath = Join-Path $integrationOutput 'whatif'
+        $preview = Invoke-HybridRecipientReconciliation -Context $context -Mode WhatIf `
+            -CreateMissingOnPremObjects -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com' `
+            -ReportFormat CSV -OutputPath $previewPath -LogPath ''
+        Assert-Equal $preview.Records[0].AdProvisioningStatus 'ExistingADAccountEligibleForExchangeRecipientProvisioning' `
+            'WhatIf must identify a suitable existing AD object'
+        Assert-Equal $preview.Records[0].RemediationStatus 'WouldRemediate' `
+            'WhatIf must preview the proposed Exchange enablement'
+        Assert-Equal $preview.Records[0].PlannedActions[0].Changes.ExistingADObject `
+            'CN=Alex,OU=Users,DC=example,DC=com' 'WhatIf must identify the exact existing AD object'
+
+        $script:HrrMockOnline = @([pscustomobject]@{
+            ExternalDirectoryObjectId = 'matched-id'
+            DisplayName = 'Matched Sample'
+            Alias = 'matched'
+            PrimarySmtpAddress = 'matched@example.com'
+            UserPrincipalName = 'matched@example.com'
+            RecipientType = 'UserMailbox'
+            RecipientTypeDetails = 'UserMailbox'
+            ExchangeGuid = '55555555-5555-5555-5555-555555555555'
+            IsDirSynced = $true
+        })
+        $warningLog = Join-Path $integrationOutput 'warning.jsonl'
+        Invoke-HybridRecipientReconciliation -Context $context -Mode Report -LogLevel Warning `
+            -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'warning') `
+            -LogPath $warningLog | Out-Null
+        $warningEvents = @(Get-Content -LiteralPath $warningLog | ForEach-Object { $_ | ConvertFrom-Json })
+        Assert-Equal ($warningEvents.Count -gt 0 -and @($warningEvents | Where-Object Level -eq 'Information').Count -eq 0) $true `
+            'Warning log level must retain warnings and suppress information events'
+        $verboseLog = Join-Path $integrationOutput 'verbose.jsonl'
+        Invoke-HybridRecipientReconciliation -Context $context -Mode Report -LogLevel Verbose `
+            -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'verbose') `
+            -LogPath $verboseLog | Out-Null
+        $verboseEvents = @(Get-Content -LiteralPath $verboseLog | ForEach-Object { $_ | ConvertFrom-Json })
+        Assert-Equal (@($verboseEvents | Where-Object EventType -eq 'ObjectDetails').Count -gt 0) $true `
+            'Verbose log level must include detailed object events'
+
+        $notificationScript = Join-Path $integrationOutput 'notify.ps1'
+        $notificationMarker = Join-Path $integrationOutput 'notification-status.txt'
+        Set-Content -LiteralPath $notificationScript -Value @"
+param([Parameter(Mandatory)][object]`$ExecutionSummary)
+Set-Content -LiteralPath '$notificationMarker' -Value `$ExecutionSummary.Status
+"@ -Encoding UTF8
+        $script:HrrMockOnlineFailure = $true
+        $notified = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+            -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'notified') -LogPath '' `
+            -FailureNotificationScript $notificationScript
+        $script:HrrMockOnlineFailure = $false
+        Assert-Equal $notified.RetrievalErrorCount 1 'A retrieval failure must be surfaced in the result'
+        Assert-Equal (Get-Content -LiteralPath $notificationMarker -Raw).Trim() 'CompletedWithErrors' `
+            'Failure notification must run after a recoverable retrieval failure'
+        $executionFailed = $false
+        try {
+            Invoke-HybridRecipientReconciliation -FailureNotificationScript $notificationScript `
+                -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'execution-failed') -LogPath '' | Out-Null
+        } catch {
+            $executionFailed = $_.Exception.Message -like '*Tenant is required*'
+        }
+        Assert-Equal $executionFailed $true 'A fatal configuration error must still fail the invocation'
+        Assert-Equal (Get-Content -LiteralPath $notificationMarker -Raw).Trim() 'ExecutionFailed' `
+            'Failure notification must run for an unhandled execution error'
+    } finally {
+        if (Test-Path -LiteralPath $integrationOutput) {
+            Remove-Item -LiteralPath $integrationOutput -Recurse -Force
+        }
+    }
+}
+
+$reportGuardFailed = $false
+try {
+    Invoke-HybridRecipientReconciliation -Mode Report -FixAll -Tenant 'example.onmicrosoft.com' -LogPath ''
+} catch {
+    $reportGuardFailed = $_.Exception.Message -like '*Report mode is read-only*'
+}
+Assert-Equal $reportGuardFailed $true 'Report mode must reject remediation requests before connecting'
+
+$authorizationGuardFailed = $false
+try {
+    Invoke-HybridRecipientReconciliation -Mode Remediate -FixRemoteRoutingAddress -Tenant 'example.onmicrosoft.com' -LogPath ''
+} catch {
+    $authorizationGuardFailed = $_.Exception.Message -like '*ConfirmRemediation*'
+}
+Assert-Equal $authorizationGuardFailed $true 'Remediate mode must require explicit authorization'
+
+Write-Output 'All offline HybridRecipientReconciler tests passed.'

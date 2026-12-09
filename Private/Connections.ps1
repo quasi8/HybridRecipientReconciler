@@ -1,0 +1,288 @@
+function Get-HrrExchangeEnvironmentName {
+    param([Parameter(Mandatory)][string]$CloudEnvironment)
+
+    switch ($CloudEnvironment) {
+        'Commercial' { return 'O365Default' }
+        'GCC' { return 'O365Default' }
+        'GCCHigh' { return 'O365USGovGCCHigh' }
+        'DoD' { return 'O365USGovDoD' }
+        default { throw "Unsupported cloud environment '$CloudEnvironment'." }
+    }
+}
+
+function Connect-HrrExchangeOnline {
+    param(
+        [Parameter(Mandatory)][object]$Configuration,
+        [Parameter(Mandatory)][object]$Context
+    )
+
+    foreach ($propertyName in @('PreExistingExchangeOnlineConnectionIds', 'ExchangeOnlineConnectionIds')) {
+        if (-not $Context.PSObject.Properties[$propertyName]) {
+            $Context | Add-Member -NotePropertyName $propertyName -NotePropertyValue @()
+        }
+    }
+
+    $connectionInfoCommand = Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue
+    if ($connectionInfoCommand) {
+        $allExisting = @(Get-ConnectionInformation -ErrorAction Stop | Where-Object { $_.State -eq 'Connected' })
+        $existing = @($allExisting | Where-Object {
+            $knownTenant = [string](Get-HrrProperty $_ @('TenantID', 'Organization'))
+            $knownTenant -and $knownTenant.Equals([string]$Configuration.Tenant, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($existing.Count -gt 0) {
+            $Context.ExchangeOnlineConnected = $true
+            return
+        }
+        $Context.PreExistingExchangeOnlineConnectionIds = @(
+            $allExisting | ForEach-Object { [string](Get-HrrProperty $_ @('ConnectionId')) } | Where-Object { $_ }
+        )
+    }
+    if (-not (Get-Command Connect-ExchangeOnline -ErrorAction SilentlyContinue)) {
+        throw 'ExchangeOnlineManagement is not installed or Connect-ExchangeOnline is unavailable.'
+    }
+    if (-not $Configuration.Tenant) {
+        throw 'Tenant is required when establishing a new Exchange Online connection.'
+    }
+
+    $parameters = @{
+        Organization = $Configuration.Tenant
+        ExchangeEnvironmentName = Get-HrrExchangeEnvironmentName $Configuration.CloudEnvironment
+        ShowBanner = $false
+        ErrorAction = 'Stop'
+    }
+    switch ($Configuration.AuthenticationMethod) {
+        'Certificate' {
+            if (-not $Configuration.ApplicationId -or
+                (-not $Configuration.CertificateThumbprint -and -not $Configuration.Certificate)) {
+                throw 'Certificate authentication requires ApplicationId and either CertificateThumbprint or Certificate.'
+            }
+            $parameters.AppId = $Configuration.ApplicationId
+            if ($Configuration.Certificate) {
+                $parameters.Certificate = $Configuration.Certificate
+            } else {
+                $parameters.CertificateThumbprint = $Configuration.CertificateThumbprint
+            }
+        }
+        'ManagedIdentity' {
+            $parameters.ManagedIdentity = $true
+            if ($Configuration.ApplicationId) {
+                $parameters.ManagedIdentityAccountId = $Configuration.ApplicationId
+            }
+        }
+        'Interactive' {}
+        'DeviceCode' { $parameters.Device = $true }
+        default { throw "Unsupported authentication method '$($Configuration.AuthenticationMethod)'." }
+    }
+    Connect-ExchangeOnline @parameters
+    $Context.ExchangeOnlineConnected = $true
+    $Context.OwnedExchangeOnline = $true
+    if (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue) {
+        $Context.ExchangeOnlineConnectionIds = @(
+            Get-ConnectionInformation -ErrorAction Stop |
+                Where-Object { $_.State -eq 'Connected' } |
+                ForEach-Object { [string](Get-HrrProperty $_ @('ConnectionId')) } |
+                Where-Object { $_ -and $Context.PreExistingExchangeOnlineConnectionIds -notcontains $_ }
+        )
+    }
+}
+
+function Connect-HrrOnPremisesExchange {
+    param(
+        [Parameter(Mandatory)][object]$Configuration,
+        [Parameter(Mandatory)][object]$Context
+    )
+
+    if (Get-Command Get-Recipient -ErrorAction SilentlyContinue) {
+        $Context.OnPremisesConnected = $true
+        return
+    }
+    if (-not $Configuration.OnPremisesExchangeUri) {
+        throw 'OnPremisesExchangeUri is required when Exchange Management Shell cmdlets are not already available.'
+    }
+    $connectionUri = [uri]$Configuration.OnPremisesExchangeUri
+    if (-not $connectionUri.IsAbsoluteUri -or $connectionUri.Scheme -ne 'https') {
+        throw 'OnPremisesExchangeUri must be an absolute HTTPS URI.'
+    }
+    $parameters = @{
+        ConfigurationName = 'Microsoft.Exchange'
+        ConnectionUri = $Configuration.OnPremisesExchangeUri
+        Authentication = $Configuration.OnPremisesAuthentication
+        ErrorAction = 'Stop'
+    }
+    if ($Configuration.OnPremisesCredential) {
+        $parameters.Credential = $Configuration.OnPremisesCredential
+    }
+    $session = New-PSSession @parameters
+    try {
+        Import-PSSession -Session $session -DisableNameChecking -AllowClobber -ErrorAction Stop | Out-Null
+    } catch {
+        Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+        throw
+    }
+    $Context.OnPremisesSession = $session
+    $Context.OnPremisesConnected = $true
+    $Context.OwnedOnPremises = $true
+}
+
+function Connect-HrrEnvironment {
+    param(
+        [Parameter(Mandatory)][object]$Configuration,
+        [Parameter(Mandatory)][object]$Context
+    )
+
+    Connect-HrrOnPremisesExchange -Configuration $Configuration -Context $Context
+    Connect-HrrExchangeOnline -Configuration $Configuration -Context $Context
+}
+
+function Disconnect-HrrEnvironment {
+    param([Parameter(Mandatory)][object]$Context)
+
+    if ($Context.OwnedExchangeOnline -and (Get-Command Disconnect-ExchangeOnline -ErrorAction SilentlyContinue)) {
+        $disconnectCommand = Get-Command Disconnect-ExchangeOnline -ErrorAction Stop
+        if ($Context.ExchangeOnlineConnectionIds -and $disconnectCommand.Parameters.ContainsKey('ConnectionId')) {
+            foreach ($connectionId in $Context.ExchangeOnlineConnectionIds) {
+                try {
+                    Disconnect-ExchangeOnline -ConnectionId $connectionId -Confirm:$false -ErrorAction Stop
+                } catch {
+                    Write-Warning "Unable to disconnect Exchange Online connection '$connectionId': $($_.Exception.Message)"
+                }
+            }
+        } elseif (-not $Context.PreExistingExchangeOnlineConnectionIds -or
+            @($Context.PreExistingExchangeOnlineConnectionIds).Count -eq 0) {
+            try {
+                Disconnect-ExchangeOnline -Confirm:$false -ErrorAction Stop
+            } catch {
+                Write-Warning "Unable to disconnect the module-created Exchange Online connection: $($_.Exception.Message)"
+            }
+        } else {
+            Write-Warning 'This Exchange Online module cannot disconnect a specific connection. Existing sessions are preserved to avoid disconnecting user-owned sessions.'
+        }
+    }
+    if ($Context.OwnedOnPremises -and $Context.OnPremisesSession) {
+        try {
+            Remove-PSSession -Session $Context.OnPremisesSession -ErrorAction Stop
+        } catch {
+            Write-Warning "Unable to remove the module-created on-premises Exchange session: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Get-HrrRecipientInventory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('OnPremises', 'ExchangeOnline')]
+        [string]$Side,
+        [string[]]$ExcludedTypes = @()
+    )
+
+    if ($Side -eq 'ExchangeOnline') {
+        $getCommand = Get-Command Get-EXORecipient -ErrorAction SilentlyContinue
+        if (-not $getCommand) {
+            throw 'Get-EXORecipient is unavailable. Install ExchangeOnlineManagement V3 and connect to Exchange Online.'
+        }
+        $properties = @(
+            'ExternalDirectoryObjectId', 'UserPrincipalName', 'PrimarySmtpAddress',
+            'Alias', 'ExchangeGuid', 'ExternalEmailAddress', 'EmailAddresses',
+            'RecipientType', 'RecipientTypeDetails', 'IsDirSynced'
+        )
+        $recipients = @(Get-EXORecipient -ResultSize Unlimited -Properties $properties -ErrorAction Stop)
+    } else {
+        if (-not (Get-Command Get-Recipient -ErrorAction SilentlyContinue)) {
+            throw 'Get-Recipient is unavailable. Connect through Exchange Management Shell or provide an on-premises Exchange URI.'
+        }
+        $recipients = @(Get-Recipient -ResultSize Unlimited -ErrorAction Stop)
+    }
+
+    foreach ($recipient in $recipients) {
+        $snapshot = ConvertTo-HrrSnapshot -Recipient $recipient -Side $Side
+        if ($ExcludedTypes -notcontains $snapshot.RecipientTypeDetails -and
+            $ExcludedTypes -notcontains $snapshot.RecipientType) {
+            $snapshot
+        }
+    }
+}
+
+function Get-HrrDirectoryInventory {
+    param(
+        [Parameter(Mandatory)][object[]]$Online,
+        [AllowNull()][string]$DomainController,
+        [AllowNull()][string]$SearchBase
+    )
+
+    $adCommand = Get-Command Get-ADObject -ErrorAction SilentlyContinue
+    if ($adCommand) {
+        $all = [System.Collections.Generic.List[object]]::new()
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $onlineOnly = @($Online)
+        for ($offset = 0; $offset -lt $onlineOnly.Count; $offset += 40) {
+            $end = [Math]::Min($offset + 39, $onlineOnly.Count - 1)
+            $filters = [System.Collections.Generic.List[string]]::new()
+            for ($index = $offset; $index -le $end; $index++) {
+                $recipient = $onlineOnly[$index]
+                $terms = [System.Collections.Generic.List[string]]::new()
+                foreach ($entry in @(
+                    @{ Attribute = 'mail'; Value = $recipient.PrimarySmtpAddress },
+                    @{ Attribute = 'userPrincipalName'; Value = $recipient.UserPrincipalName },
+                    @{ Attribute = 'mailNickname'; Value = $recipient.Alias },
+                    @{ Attribute = 'sAMAccountName'; Value = $recipient.Alias }
+                )) {
+                    if ($entry.Value) {
+                        $escaped = Get-HrrLdapEscapedValue ([string]$entry.Value)
+                        $terms.Add("($($entry.Attribute)=$escaped)")
+                    }
+                }
+                foreach ($address in $recipient.EmailAddresses) {
+                    $text = [string]$address
+                    if ($text -match '^[A-Za-z][A-Za-z0-9-]*:') {
+                        $escaped = Get-HrrLdapEscapedValue $text
+                        $terms.Add("(proxyAddresses=$escaped)")
+                    }
+                }
+                if ($terms.Count -gt 0) {
+                    $filters.Add("(|$($terms -join ''))")
+                }
+            }
+            if ($filters.Count -eq 0) { continue }
+            $parameters = @{
+                LDAPFilter = "(|$($filters -join ''))"
+                Properties = @('mail', 'proxyAddresses', 'userPrincipalName', 'mailNickname', 'sAMAccountName', 'objectClass', 'objectGUID', 'groupType', 'Enabled', 'targetAddress')
+                ErrorAction = 'Stop'
+            }
+            if ($DomainController) { $parameters.Server = $DomainController }
+            if ($SearchBase) { $parameters.SearchBase = $SearchBase }
+            foreach ($directoryObject in @(Get-ADObject @parameters)) {
+                $snapshot = ConvertTo-HrrSnapshot -Recipient $directoryObject -Side OnPremises
+                $uniqueId = if ($snapshot.DistinguishedName) { $snapshot.DistinguishedName } else { $snapshot.Identity }
+                if ($uniqueId -and $seen.Add($uniqueId)) {
+                    $all.Add($snapshot)
+                }
+            }
+        }
+        return [pscustomobject]@{ Available = $true; Objects = $all.ToArray(); Source = 'ActiveDirectoryModule'; Error = $null }
+    }
+
+    $getUser = Get-Command Get-User -ErrorAction SilentlyContinue
+    $getGroup = Get-Command Get-Group -ErrorAction SilentlyContinue
+    if ($getUser -and $getGroup) {
+        try {
+            $users = @(Get-User -ResultSize Unlimited -ErrorAction Stop)
+            $groups = @(Get-Group -ResultSize Unlimited -ErrorAction Stop)
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $objects = @($users + $groups | ForEach-Object {
+                $snapshot = ConvertTo-HrrSnapshot -Recipient $_ -Side OnPremises
+                $uniqueId = if ($snapshot.DistinguishedName) { $snapshot.DistinguishedName } else { $snapshot.Identity }
+                if (-not $uniqueId -or $seen.Add($uniqueId)) { $snapshot }
+            })
+            return [pscustomobject]@{ Available = $true; Objects = $objects; Source = 'ExchangeDirectoryView'; Error = $null }
+        } catch {
+            return [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ExchangeDirectoryView'; Error = $_.Exception.Message }
+        }
+    }
+    return [pscustomobject]@{
+        Available = $false
+        Objects = @()
+        Source = 'Unavailable'
+        Error = 'ActiveDirectory module and Exchange Get-User/Get-Group inventory cmdlets are unavailable.'
+    }
+}

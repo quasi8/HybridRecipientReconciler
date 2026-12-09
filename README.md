@@ -1,0 +1,137 @@
+# Hybrid Recipient Reconciler
+
+PowerShell module for auditing and cautiously reconciling recipients across one on-premises Exchange organization, one AD forest, and one Exchange Online tenant. The primary target is Exchange Server Subscription Edition; compatibility checks are capability-based where possible.
+
+## Safety boundary
+
+The module never creates an AD user, group, contact, or other security principal. `-CreateMissingOnPremObjects` is restricted to Exchange `Enable-*` cmdlets targeting one uniquely matched, already-existing AD object. It does not call `New-ADUser`, `New-ADGroup`, `New-ADObject`, `New-Mailbox`, `New-RemoteMailbox`, `New-MailContact`, or other AD-object-creating cmdlets.
+
+If no suitable object exists, the report says which AD object type is needed and recommends manual provisioning. Automatic Exchange recipient enablement is limited to types with a dedicated supported handler and successful safety checks. Microsoft 365 groups and unknown recipient types require manual handling.
+
+Report mode is the default and is read-only. WhatIf mode reports planned changes. Remediate mode requires both an explicit action switch and `-ConfirmRemediation`; PowerShell `ShouldProcess` confirmation and `-WhatIf` remain in effect. Test in a non-production hybrid environment before enabling writes.
+
+## Contents
+
+- `HybridRecipientReconciler.psd1` / `.psm1`: module manifest and loader.
+- `Private/`: correlation, connection, reporting, discovery, eligibility, and remediation logic.
+- `Public/`: the supported connection and reconciliation commands.
+- `Invoke-HybridRecipientReconciliation.ps1`: scheduled-run entry point with process exit codes.
+- `tests/Run.Tests.ps1`: offline core regression tests; no Exchange or AD connection needed.
+- `docs/`: matching, scenarios, permissions, operations, limitations, and recovery.
+- `Examples/`: synthetic sample CSV and HTML reports.
+
+## Requirements and installation
+
+- Windows PowerShell 5.1 is the syntax/runtime baseline.
+- Exchange Online PowerShell V3 module (`ExchangeOnlineManagement`).
+- Exchange Management Shell session or a remote Exchange PowerShell endpoint.
+- Optional Active Directory PowerShell module. Without it, the module falls back to on-premises `Get-User` and `Get-Group` inventories. This fallback may not see unmail-enabled contacts or all AD object types, so use the AD module for authoritative missing-object decisions.
+- Read-only report execution requires Exchange recipient read access in both environments. AD lookup requires read access to the configured search base.
+- Remediation additionally requires appropriate on-premises Exchange RBAC to run the selected `Enable-*` / `Set-RemoteMailbox` commands against existing objects.
+- Exchange Online app-only authentication requires an appropriately registered app, certificate available to the process identity, Exchange application permissions, and tenant admin consent. Managed identity requires a supported host and Exchange configuration. Do not put credentials or private keys in source files or command-line arguments.
+
+Import from an Exchange Management Shell:
+
+```powershell
+Import-Module .\HybridRecipientReconciler.psd1
+```
+
+Or use the standalone entry point, which establishes connections when needed:
+
+```powershell
+.\Invoke-HybridRecipientReconciliation.ps1 -Tenant contoso.onmicrosoft.com `
+  -AuthenticationMethod Certificate -ApplicationId '<app-id>' `
+  -CertificateThumbprint '<certificate-thumbprint>' `
+  -OnPremisesExchangeUri 'https://exchange.contoso.com/PowerShell/' `
+  -ReportFormat Both
+```
+
+The certificate is resolved from the executing account's certificate store by Exchange Online PowerShell. Use Task Scheduler's “Run whether user is logged on or not” and grant the task identity access to the certificate private key. Managed identity is available only in supported hosting environments.
+
+## Authentication and connections
+
+`Connect-HybridRecipientEnvironment` supports certificate, managed identity, interactive, and device-code authentication. The module reuses an existing connected Exchange Online session and existing Exchange Management Shell cmdlets. It creates a remote session only when `-OnPremisesExchangeUri` is supplied and removes only sessions it created.
+
+Cloud choices are `Commercial`, `GCC`, `GCCHigh`, and `DoD`. Environment names are passed through Exchange Online PowerShell's `-ExchangeEnvironmentName`; confirm support against the installed ExchangeOnlineManagement module and tenant cloud before deployment. GCC uses the module's public environment setting; GCC High and DoD use their dedicated settings.
+
+For a long-lived run with explicit connection lifecycle:
+
+```powershell
+$context = Connect-HybridRecipientEnvironment -Tenant contoso.onmicrosoft.com `
+  -AuthenticationMethod Certificate -ApplicationId '<app-id>' `
+  -CertificateThumbprint '<thumbprint>' `
+  -OnPremisesExchangeUri 'https://exchange.contoso.com/PowerShell/'
+try {
+    Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+      -OutputPath 'D:\HybridReports' -ReportFormat Both
+} finally {
+    Disconnect-HybridRecipientEnvironment -Context $context
+}
+```
+
+## Typical runs
+
+Read-only report (default mode):
+
+```powershell
+Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com `
+  -ReportFormat Both -OutputPath 'D:\HybridReports' `
+  -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+```
+
+Eligibility and action preview:
+
+```powershell
+Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode WhatIf `
+  -CreateMissingOnPremObjects -FixRemoteRoutingAddress `
+  -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+```
+
+WhatIf displays the proposed targets/attributes and does not change Exchange or AD. Use an explicit domain when tenant-domain discovery is ambiguous or when the organization uses a non-default routing domain.
+
+Correct only on-premises remote routing addresses:
+
+```powershell
+Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode Remediate `
+  -ConfirmRemediation -FixRemoteRoutingAddress `
+  -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+```
+
+Create Exchange recipients only against eligible, existing AD objects:
+
+```powershell
+Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode Remediate `
+  -ConfirmRemediation -CreateMissingOnPremObjects `
+  -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+```
+
+Fix an Exchange GUID using the Exchange Online value as explicitly selected authority:
+
+```powershell
+Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode Remediate `
+  -ConfirmRemediation -FixExchangeGuid -RemediationAuthority ExchangeOnline
+```
+
+`OnPremises` is the default authority. The implementation never writes Exchange Online recipient attributes directly. When the selected authority cannot be applied through a supported on-premises cmdlet, it records a skip/manual-review reason. `Automatic` skips GUID conflicts that cannot be resolved confidently.
+
+FixAll enables only the implemented operations, while retaining exclusions and all eligibility checks:
+
+```powershell
+Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode WhatIf `
+  -FixAll -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+
+Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode Remediate `
+  -ConfirmRemediation -FixAll -RemoteRoutingDomain contoso.mail.onmicrosoft.com
+```
+
+## Operating notes
+
+- Set `-DomainController` and `-SearchBase` to constrain optional AD searches.
+- Exclusions are separate for on-premises discovery, Exchange Online discovery, comparison, reporting, remediation, and Exchange recipient creation. Type names are Exchange `RecipientType` or `RecipientTypeDetails` values.
+- `-SeparateScenarioCsv` writes a master CSV and a CSV per scenario. HTML and CSV filenames are timestamped by default.
+- JSON Lines audit events are written to `-LogPath`; `-LogLevel` accepts `Error`, `Warning`, `Information` (default), or `Verbose`. Verbose adds detailed per-object report fields. Logs do not contain credentials, tokens, certificates, or complete recipient objects.
+- `-FailureNotificationScript` optionally invokes a local PowerShell script when retrieval, AD lookup, or remediation fails, and when execution terminates with an error. The script must accept an `-ExecutionSummary` object parameter; the object includes status, execution ID, errors, and report paths when available.
+- Exit code from the entry point is `0` for a completed run, `1` for an unhandled execution failure, and `2` when one or more remediation actions fail.
+- Scheduled execution should start in a controlled working directory, use absolute report/log paths, use a dedicated least-privilege account, and alert on nonzero process exit codes.
+
+See [Identity correlation](docs/IDENTITY-CORRELATION.md), [Scenario reference](docs/SCENARIOS.md), and [Operations and recovery](docs/OPERATIONS.md).

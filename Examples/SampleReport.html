@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hybrid Recipient Reconciliation — sample</title>
+  <style>
+    body { font-family: Segoe UI, Arial, sans-serif; margin: 2rem; color: #222; }
+    table { border-collapse: collapse; width: 100%; margin-bottom: 2rem; }
+    th, td { border: 1px solid #bbb; padding: .4rem; text-align: left; }
+    th { background: #e8eef5; }
+  </style>
+</head>
+<body>
+  <h1>Hybrid Recipient Reconciliation</h1>
+  <h2>Executive summary</h2>
+  <table>
+    <tr><th>Execution</th><td>synthetic-example</td></tr>
+    <tr><th>Mode</th><td>WhatIf</td></tr>
+    <tr><th>On-premises discovered</th><td>42</td></tr>
+    <tr><th>Exchange Online discovered</th><td>43</td></tr>
+    <tr><th>Correlated</th><td>41</td></tr>
+    <tr><th>Discrepancies</th><td>3</td></tr>
+    <tr><th>Remediation outcomes</th><td>0 changes; 1 eligible action previewed</td></tr>
+  </table>
+  <h2>ExistingADAccountEligibleForExchangeRecipientProvisioning (1)</h2>
+  <table>
+    <tr><th>DisplayName</th><th>RecipientType</th><th>AD required type</th><th>Action preview</th></tr>
+    <tr><td>Cloud User</td><td>UserMailbox</td><td>Existing user</td><td>Enable-RemoteMailbox on matched AD object</td></tr>
+  </table>
+  <p>All sample values are synthetic. No AD account creation is performed.</p>
+</body>
+</html>
