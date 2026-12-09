@@ -1,32 +1,106 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <title>Hybrid Recipient Reconciliation — sample</title>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hybrid Recipient Reconciliation</title>
   <style>
-    body { font-family: Segoe UI, Arial, sans-serif; margin: 2rem; color: #222; }
-    table { border-collapse: collapse; width: 100%; margin-bottom: 2rem; }
-    th, td { border: 1px solid #bbb; padding: .4rem; text-align: left; }
-    th { background: #e8eef5; }
+    :root {
+      --bg: #0f172a; --surface: #1e293b; --surface2: #334155; --border: #475569;
+      --text: #e2e8f0; --muted: #94a3b8; --accent: #3b82f6; --green: #22c55e;
+      --orange: #f97316; --red: #ef4444; --purple: #a855f7; --cyan: #06b6d4;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 'Segoe UI', system-ui, sans-serif; }
+    .header { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 28px; background: linear-gradient(135deg,#1e3a5f 0%,#0f172a 100%); border-bottom: 1px solid var(--border); }
+    .header h1 { margin: 0; font-size: 1.4rem; font-weight: 650; }
+    .header h1 span { color: var(--cyan); }
+    .meta { color: var(--muted); font-size: .85rem; }
+    .nav { position: sticky; top: 75px; z-index: 2; display: flex; overflow-x: auto; gap: 4px; padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
+    .nav a { flex: 0 0 auto; padding: 11px 14px; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; }
+    .nav a:hover { color: var(--text); background: var(--surface2); border-bottom-color: var(--accent); }
+    .container { max-width: 1500px; margin: auto; padding: 24px; }
+    .section-title { margin: 0 0 16px; padding-bottom: 8px; border-bottom: 1px solid var(--border); font-size: 1.12rem; }
+    .card-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 14px; margin-bottom: 24px; }
+    .card { min-width: 0; padding: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+    .card .label { color: var(--muted); font-size: .76rem; letter-spacing: .06em; text-transform: uppercase; }
+    .card .value { margin-top: 4px; font-size: 1.8rem; font-weight: 700; }
+    .card .sub, .count { color: var(--muted); font-size: .84rem; }
+    .card.green .value { color: var(--green); } .card.blue .value { color: var(--accent); }
+    .card.orange .value { color: var(--orange); } .card.red .value { color: var(--red); }
+    .card.purple .value { color: var(--purple); } .card.cyan .value { color: var(--cyan); }
+    .report-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,420px),1fr)); gap: 16px; margin-bottom: 24px; }
+    .report-grid .card { overflow: hidden; }
+    .table-wrap { overflow-x: auto; margin: 0 -2px; }
+    table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: auto; font-size: .84rem; }
+    th { position: sticky; top: 122px; z-index: 1; background: var(--surface2); color: var(--text); text-align: left; white-space: nowrap; border-bottom: 2px solid var(--border); }
+    th, td { padding: 9px 11px; vertical-align: top; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+    tr:hover td { background: rgba(59,130,246,.08); }
+    .scenario { margin: 18px 0; }
+    footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px solid var(--border); font-size: .82rem; }
+    @media (max-width: 680px) { .header { position: static; padding: 16px; } .nav { top: 0; padding: 0 8px; } .container { padding: 16px 10px; } }
+    @media print { body { background: #fff; color: #111; } .header, .nav { position: static; background: #f2f5f9; color: #111; } .nav { display: none; } .card { break-inside: avoid; background: #fff; border-color: #bbb; } .card .label, .card .sub, .count, footer { color: #444; } table { min-width: 0; font-size: 8pt; } th { position: static; background: #e8eef5; color: #111; } th, td { border-color: #bbb; } .scenario { break-inside: avoid; } }
   </style>
 </head>
 <body>
-  <h1>Hybrid Recipient Reconciliation</h1>
-  <h2>Executive summary</h2>
-  <table>
-    <tr><th>Execution</th><td>synthetic-example</td></tr>
-    <tr><th>Mode</th><td>WhatIf</td></tr>
-    <tr><th>On-premises discovered</th><td>42</td></tr>
-    <tr><th>Exchange Online discovered</th><td>43</td></tr>
-    <tr><th>Correlated</th><td>41</td></tr>
-    <tr><th>Discrepancies</th><td>3</td></tr>
-    <tr><th>Remediation outcomes</th><td>0 changes; 1 eligible action previewed</td></tr>
-  </table>
-  <h2>ExistingADAccountEligibleForExchangeRecipientProvisioning (1)</h2>
-  <table>
-    <tr><th>DisplayName</th><th>RecipientType</th><th>AD required type</th><th>Action preview</th></tr>
-    <tr><td>Cloud User</td><td>UserMailbox</td><td>Existing user</td><td>Enable-RemoteMailbox on matched AD object</td></tr>
-  </table>
-  <p>All sample values are synthetic. No AD account creation is performed.</p>
+  <header class="header">
+    <h1><span>&#8644;</span> Hybrid Recipient Reconciliation</h1>
+    <div class="meta">Generated 2025-01-01T00:00:00Z &middot; Mode WhatIf</div>
+  </header>
+  <nav class="nav">
+    <a href="#summary">Dashboard</a>
+    <a href="#scenario-counts">Scenarios</a>
+    <a href="#recipient-types">Recipient types</a>
+    <a href="#sync-status">Synchronization</a>
+    <a href="#recipient-details">Recipient details</a>
+  </nav>
+  <main class="container">
+    <section id="summary">
+      <h2 class="section-title">Executive summary</h2>
+      <div class="card-grid">
+        <article class="card cyan"><div class="label">On-premises</div><div class="value">42</div><div class="sub">Recipients discovered</div></article>
+        <article class="card blue"><div class="label">Exchange Online</div><div class="value">43</div><div class="sub">Recipients discovered</div></article>
+        <article class="card green"><div class="label">Correlated</div><div class="value">41</div><div class="sub">High/medium/low confidence</div></article>
+        <article class="card green"><div class="label">Matching</div><div class="value">39</div><div class="sub">No detected discrepancies</div></article>
+        <article class="card orange"><div class="label">Discrepancies</div><div class="value">3</div><div class="sub">Recipients require review</div></article>
+        <article class="card purple"><div class="label">Remediation eligible</div><div class="value">1</div><div class="sub">Passed current checks</div></article>
+        <article class="card blue"><div class="label">Remediation attempts</div><div class="value">0</div><div class="sub">Authorized operations</div></article>
+        <article class="card green"><div class="label">Remediation successes</div><div class="value">0</div><div class="sub">Verified operations</div></article>
+        <article class="card red"><div class="label">Remediation failures</div><div class="value">0</div><div class="sub">See audit log</div></article>
+      </div>
+    </section>
+    <div class="report-grid">
+      <section class="card" id="scenario-counts"><h2 class="section-title">Counts by scenario</h2><div class="table-wrap">
+        <table><tr><th>Scenario</th><th>Count</th></tr><tr><td>ExistingADAccountEligibleForExchangeRecipientProvisioning</td><td>1</td></tr><tr><td>NoCorrespondingADAccountFound</td><td>1</td></tr></table>
+      </div></section>
+      <section class="card" id="recipient-types"><h2 class="section-title">Counts by recipient type</h2><div class="table-wrap">
+        <table><tr><th>RecipientType</th><th>Count</th></tr><tr><td>UserMailbox</td><td>43</td></tr></table>
+      </div></section>
+      <section class="card" id="sync-status"><h2 class="section-title">Counts by synchronization status</h2><div class="table-wrap">
+        <table><tr><th>SynchronizationStatus</th><th>Count</th></tr><tr><td>Synchronized</td><td>42</td></tr><tr><td>CloudOnly/NotSynchronized</td><td>1</td></tr></table>
+      </div></section>
+    </div>
+    <section id="recipient-details">
+      <h2 class="section-title">Recipient details</h2>
+      <section class="card scenario">
+        <h3 class="section-title">ExistingADAccountEligibleForExchangeRecipientProvisioning <span class="count">(1)</span></h3>
+        <div class="table-wrap">
+          <table>
+            <tr><th>DisplayName</th><th>ExternalDirectoryObjectId</th><th>OnPremADExternalDirectoryObjectId</th><th>RecipientType</th><th>MatchMethod</th><th>MatchConfidence</th><th>AdProvisioningStatus</th><th>RemediationStatus</th></tr>
+            <tr><td>Cloud User</td><td>00000000-0000-0000-0000-000000000002</td><td>00000000-0000-0000-0000-000000000002</td><td>UserMailbox</td><td>None</td><td>None</td><td>ExistingADAccountEligibleForExchangeRecipientProvisioning</td><td>WouldRemediate</td></tr>
+          </table>
+        </div>
+      </section>
+      <section class="card scenario">
+        <h3 class="section-title">NoCorrespondingADAccountFound <span class="count">(1)</span></h3>
+        <div class="table-wrap">
+          <table><tr><th>DisplayName</th><th>ExternalDirectoryObjectId</th><th>OnPremADExternalDirectoryObjectId</th><th>AdProvisioningStatus</th></tr>
+            <tr><td>Unmatched User</td><td>00000000-0000-0000-0000-000000000003</td><td></td><td>NoCorrespondingADAccountFound</td></tr>
+          </table>
+        </div>
+      </section>
+    </section>
+    <footer>Execution sample-execution &middot; Started 2025-01-01T00:00:00Z &middot; WhatIf</footer>
+  </main>
 </body>
 </html>

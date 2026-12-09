@@ -5,11 +5,14 @@ The reconciliation engine normalizes SMTP addresses, UPNs, aliases, immutable ID
 For each Exchange Online recipient, candidates must have a compatible recipient family. The engine considers identifiers in this order:
 
 1. `ExternalDirectoryObjectId`
-2. `ImmutableId` / source anchor when exposed on both sides
-3. Primary SMTP address
-4. UPN
-5. Exchange GUID
-6. Alias
+2. On-premises AD `msDS-ExternalDirectoryObjectId`
+3. `ImmutableId` / source anchor when exposed on both sides
+4. Primary SMTP address
+5. UPN
+6. Exchange GUID
+7. Alias
+
+When the optional AD lookup is available, the normalized Exchange Online `ExternalDirectoryObjectId` is compared with the AD `msDS-ExternalDirectoryObjectId`. A unique equality is a high-confidence correlation, including when the Exchange recipient's own property is unavailable. If either value is absent, the remaining matching strategies continue. A populated mismatch blocks lower-priority correlation and automatic remediation, and is reported for review. AD lookup remains optional and does not require the Active Directory PowerShell module.
 
 The first identifier with a unique compatible candidate establishes the correlation, and the method/confidence are retained on the report row. A duplicate value at the selected priority is ambiguous. A difference in populated `ExternalDirectoryObjectId` or immutable/source-anchor values blocks a lower-priority match and is reported as an identity conflict. Display names are never matching keys. Reusing an on-premises candidate for multiple cloud recipients marks the later match as many-to-one ambiguity.
 

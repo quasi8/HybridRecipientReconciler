@@ -223,6 +223,7 @@ function Get-HrrDirectoryInventory {
                 $terms = [System.Collections.Generic.List[string]]::new()
                 foreach ($entry in @(
                     @{ Attribute = 'mail'; Value = $recipient.PrimarySmtpAddress },
+                    @{ Attribute = 'msDS-ExternalDirectoryObjectId'; Value = $recipient.ExternalDirectoryObjectId },
                     @{ Attribute = 'userPrincipalName'; Value = $recipient.UserPrincipalName },
                     @{ Attribute = 'mailNickname'; Value = $recipient.Alias },
                     @{ Attribute = 'sAMAccountName'; Value = $recipient.Alias }
@@ -246,7 +247,7 @@ function Get-HrrDirectoryInventory {
             if ($filters.Count -eq 0) { continue }
             $parameters = @{
                 LDAPFilter = "(|$($filters -join ''))"
-                Properties = @('mail', 'proxyAddresses', 'userPrincipalName', 'mailNickname', 'sAMAccountName', 'objectClass', 'objectGUID', 'groupType', 'Enabled', 'targetAddress')
+                Properties = @('mail', 'proxyAddresses', 'userPrincipalName', 'mailNickname', 'sAMAccountName', 'msDS-ExternalDirectoryObjectId', 'objectClass', 'objectGUID', 'groupType', 'Enabled', 'targetAddress')
                 ErrorAction = 'Stop'
             }
             if ($DomainController) { $parameters.Server = $DomainController }

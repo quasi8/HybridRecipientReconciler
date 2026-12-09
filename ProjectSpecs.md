@@ -143,6 +143,8 @@ Matching must be type-aware and account for the different properties available i
 Important requirements:
 
 - Normalize SMTP addresses and UPNs before comparison.
+- Where available, retrieve Exchange Online `ExternalDirectoryObjectId` and the on-premises AD `msDS-ExternalDirectoryObjectId` attribute, normalize both values, and compare them. A verified match is a high-confidence correlation. If either value is absent, continue with the remaining matching strategies. If both values exist and conflict, flag the recipient for review and prohibit automatic remediation.
+- AD attribute retrieval is optional and must not make the Active Directory PowerShell module a mandatory dependency.
 - Handle null or missing properties.
 - Detect duplicate identifiers.
 - Identify potential one-to-many and many-to-one matches.
@@ -540,8 +542,13 @@ Before creating an on-premises Exchange recipient, verify: correct EXO-to-existi
 
 The plan must identify each failed eligibility check and explain why automatic remediation is unavailable. `FixAll` cannot override those checks, exclusions, source-of-authority safeguards, or WhatIf behavior.
 
+### External Directory Object ID correlation
+
+When available, compare the normalized Exchange Online `ExternalDirectoryObjectId` with the on-premises AD `msDS-ExternalDirectoryObjectId` value. A verified equality is a high-confidence identity correlation. Missing values do not stop the remaining matching strategies; conflicting values require review and block all automatic remediation. Retrieving the AD attribute must remain optional and must not require the Active Directory PowerShell module.
+
 ### Implementation consequences
 
 - Exchange `Enable-*` cmdlets may enable a recipient on a matched existing AD object. `New-*` cmdlets that create AD-backed users/groups/contacts are prohibited for this purpose.
 - Exchange/AD capability detection and object-class/type validation are required. Ambiguous identities, conflicting attributes, unavailable AD lookup, unsupported types, and unknown routing domains fail closed.
 - The initial release is single-organization/single-forest/single-tenant while keeping the reconciliation engine independent of connection implementation.
+

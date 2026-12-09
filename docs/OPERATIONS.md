@@ -26,7 +26,7 @@ Use the Windows PowerShell 5.1 host for the stated baseline, run as a dedicated 
 
 ## Report fields and audit trail
 
-CSV includes identity, sync, GUID, routing, correlation, proposed changes, scenario, and remediation fields. HTML provides an executive summary and a section per scenario. The JSON Lines log records execution ID, timestamp, mode, tenant/cloud/authentication method, counts, errors, and remediation before/after details. `-LogLevel` filters events (`Error`, `Warning`, `Information`, or `Verbose`); verbose adds detailed object rows. Authentication secrets and full recipient objects are not serialized into the audit log.
+CSV includes identity, the on-premises AD external directory object ID when available, sync, GUID, routing, correlation, proposed changes, scenario, and remediation fields. HTML provides a responsive dashboard with summary cards, navigation, scenario tables, and print styling. The JSON Lines log records execution ID, timestamp, mode, tenant/cloud/authentication method, counts, errors, and remediation before/after details. `-LogLevel` filters events (`Error`, `Warning`, `Information`, or `Verbose`); verbose adds detailed object rows. Authentication secrets and full recipient objects are not serialized into the audit log.
 
 An optional local script can receive failure summaries through `-FailureNotificationScript`. Implement its interface as `param([object]$ExecutionSummary)`; the summary's `Status` distinguishes `CompletedWithErrors` from `ExecutionFailed`. Treat the summary and notification destination as sensitive operational data.
 

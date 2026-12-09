@@ -196,7 +196,19 @@ function Invoke-HybridRecipientReconciliation {
         $metadata.ExchangeOnlineDiscovered = $online.Count
         $compareOnPrem = @($onPrem | Where-Object { -not (Test-HrrTypeExcluded $_ $ExcludeComparisonType) })
         $compareOnline = @($online | Where-Object { -not (Test-HrrTypeExcluded $_ $ExcludeComparisonType) })
-        $correlations = @(Get-HrrCorrelations -OnPrem $compareOnPrem -Online $compareOnline)
+        $directoryInventoryLoadedForCorrelation = $false
+        $directoryCommandAvailable = [bool](Get-Command Get-ADObject -ErrorAction SilentlyContinue)
+        if ($directoryCommandAvailable -and $compareOnline.Count -gt 0) {
+            try {
+                $directory = Get-HrrDirectoryInventory -Online $compareOnline `
+                    -DomainController $DomainController -SearchBase $SearchBase
+            } catch {
+                $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ActiveDirectory'; Error = $_.Exception.Message }
+            }
+            $directoryInventoryLoadedForCorrelation = $true
+        }
+        $correlations = @(Get-HrrCorrelations -OnPrem $compareOnPrem -Online $compareOnline `
+            -DirectoryObjects @($directory.Objects))
         foreach ($correlation in $correlations) {
             $record = Compare-HrrPair $correlation
             if ((Test-HrrTypeExcluded $(if ($record.Online) { $record.Online } else { $record.OnPrem }) $ExcludeComparisonType)) {
@@ -231,14 +243,14 @@ function Invoke-HybridRecipientReconciliation {
         }
 
         $onlineOnly = @($records | Where-Object { $_.Online -and -not $_.OnPrem })
-        if ($onlineOnly.Count -gt 0) {
+        if ($onlineOnly.Count -gt 0 -and -not $directoryInventoryLoadedForCorrelation) {
             try {
                 $directory = Get-HrrDirectoryInventory -Online @($onlineOnly.Online) `
                     -DomainController $DomainController -SearchBase $SearchBase
             } catch {
                 $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ActiveDirectory'; Error = $_.Exception.Message }
             }
-        } else {
+        } elseif ($onlineOnly.Count -eq 0 -and -not $directoryInventoryLoadedForCorrelation) {
             $directory = [pscustomobject]@{ Available = $true; Objects = @(); Source = 'NotRequired'; Error = $null }
         }
 
@@ -527,7 +539,7 @@ function Invoke-HybridRecipientReconciliation {
             StartedAt = $startedAt
             OnPremisesDiscovered = $onPrem.Count
             ExchangeOnlineDiscovered = $online.Count
-            Correlated = @($records | Where-Object { $_.MatchMethod -and $_.MatchConfidence -ne 'Ambiguous' }).Count
+            Correlated = @($records | Where-Object { $_.MatchConfidence -in @('High', 'Medium', 'Low') }).Count
             Matching = @($records | Where-Object ReconciliationStatus -eq 'Match').Count
             Discrepancies = $metadata.Discrepancies
             RemediationAttempts = $metadata.RemediationAttempts

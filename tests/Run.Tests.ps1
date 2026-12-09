@@ -44,6 +44,57 @@ function Assert-Equal {
     $result = @(Get-HrrCorrelations -OnPrem @($local) -Online @($cloud))
     Assert-Equal $result[0].MatchMethod 'ExternalDirectoryObjectId' 'Correlation must prefer ExternalDirectoryObjectId'
 
+    $adIdLocal = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=AD ID User,OU=Users,DC=example,DC=com'
+        PrimarySmtpAddress = 'ad-id@example.com'
+        Alias = 'ad-id'
+        RecipientTypeDetails = 'RemoteUserMailbox'
+        RecipientType = 'UserMailbox'
+    }) -Side OnPremises
+    $adIdOnline = New-TestRecipient ExchangeOnline 'cloud-ad-id' 'ad-id@example.com' 'ad-id' `
+        '44444444-4444-4444-4444-444444444444'
+    $adIdObject = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=AD ID User,OU=Users,DC=example,DC=com'
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        'msDS-ExternalDirectoryObjectId' = 'CLOUD-AD-ID'
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($adIdOnline) -DirectoryObjects @($adIdObject))
+    Assert-Equal $result[0].MatchMethod 'ADExternalDirectoryObjectId' `
+        'A matching AD ExternalDirectoryObjectId must establish correlation'
+    Assert-Equal $result[0].MatchConfidence 'High' 'A verified AD ExternalDirectoryObjectId must have high confidence'
+
+    $conflictingAdIdObject = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=AD ID User,OU=Users,DC=example,DC=com'
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        'msDS-ExternalDirectoryObjectId' = 'different-cloud-id'
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($adIdOnline) `
+        -DirectoryObjects @($conflictingAdIdObject))
+    Assert-Equal $result[0].IdentityConflict 'ADExternalDirectoryObjectId' `
+        'A conflicting AD ExternalDirectoryObjectId must block lower-priority correlation'
+
+    $script:HrrRequestedAdProperties = @()
+    $script:HrrObservedAdFilter = $null
+    function Get-ADObject {
+        [CmdletBinding()]
+        param([string]$LDAPFilter,[string[]]$Properties,[string]$Server,[string]$SearchBase)
+        $script:HrrRequestedAdProperties = $Properties
+        $script:HrrObservedAdFilter = $LDAPFilter
+        [pscustomobject]@{
+            DistinguishedName = 'CN=AD ID User,OU=Users,DC=example,DC=com'
+            ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+            'msDS-ExternalDirectoryObjectId' = 'cloud-ad-id'
+        }
+    }
+    $adInventory = Get-HrrDirectoryInventory -Online @($adIdOnline)
+    Assert-Equal $adInventory.Objects[0].ADExternalDirectoryObjectId 'cloud-ad-id' `
+        'AD inventory must normalize and retain msDS-ExternalDirectoryObjectId'
+    Assert-Equal ($script:HrrRequestedAdProperties -contains 'msDS-ExternalDirectoryObjectId') $true `
+        'AD inventory must request msDS-ExternalDirectoryObjectId when the optional AD cmdlet exists'
+    Assert-Equal ($script:HrrObservedAdFilter.Contains('msDS-ExternalDirectoryObjectId=cloud-ad-id')) $true `
+        'AD inventory must be able to find a directory object by its external directory ID'
+    Remove-Item Function:\Get-ADObject -ErrorAction Stop
+
     $duplicate = New-TestRecipient OnPremises 'same-id' 'alex@example.com' 'alex' '11111111-1111-1111-1111-111111111111' 'RemoteUserMailbox'
     $result = @(Get-HrrCorrelations -OnPrem @($local, $duplicate) -Online @($cloud))
     Assert-Equal $result[0].MatchConfidence 'Ambiguous' 'Duplicate strong identifiers must be ambiguous'
@@ -111,6 +162,25 @@ function Assert-Equal {
     Assert-Equal $record.AdObjectStatus 'ExistingADAccountWithoutExchangeRecipient' `
         'Existing AD object classification must be reported separately'
 
+    $conflictingAdUser = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=Alex,OU=Users,DC=example,DC=com'
+        ObjectClass = @('top', 'person', 'organizationalPerson', 'user')
+        mail = 'alex@example.com'
+        userPrincipalName = 'alex@example.com'
+        mailNickname = 'alex'
+        proxyAddresses = @('SMTP:alex@example.com')
+        'msDS-ExternalDirectoryObjectId' = 'different-cloud-uid'
+    }) -Side OnPremises
+    $conflictingProvisioningRecord = Compare-HrrPair ([pscustomobject]@{
+        OnPrem = $null; Online = $onlineForProvisioning; MatchMethod = $null
+        MatchConfidence = 'None'; IdentityConflict = $null; Scenario = @('OnlyInExchangeOnline')
+    })
+    Get-HrrProvisioningAssessment -Record $conflictingProvisioningRecord `
+        -DirectoryInventory ([pscustomobject]@{ Available = $true; Objects = @($conflictingAdUser); Source = 'ActiveDirectoryModule'; Error = $null }) `
+        -OnPremRecipients @() -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com'
+    Assert-Equal $conflictingProvisioningRecord.RemediationEligible $false `
+        'A conflicting AD ExternalDirectoryObjectId must block recipient provisioning'
+
     $missingRecord = Compare-HrrPair ([pscustomobject]@{
         OnPrem = $null; Online = $onlineForProvisioning; MatchMethod = $null
         MatchConfidence = 'None'; IdentityConflict = $null; Scenario = @('OnlyInExchangeOnline')
@@ -145,9 +215,13 @@ function Assert-Equal {
         Assert-Equal $csv[0].ExecutionId 'offline-test' 'CSV must contain execution metadata'
         Assert-Equal ([bool]$csv[0].PSObject.Properties['ProposedChanges']) $true `
             'CSV must include proposed changes in the report schema'
+        Assert-Equal ([bool]$csv[0].PSObject.Properties['OnPremADExternalDirectoryObjectId']) $true `
+            'CSV must include the on-premises AD external directory object ID when available'
         $html = Get-Content -LiteralPath (Join-Path $testOutput 'HybridRecipientReconciliation.html') -Raw
-        Assert-Equal ($html.Contains('Counts by recipient type') -and $html.Contains('Counts by synchronization status')) $true `
-            'HTML must include recipient and synchronization summary sections'
+        Assert-Equal ($html.Contains('Counts by recipient type') -and $html.Contains('Counts by synchronization status') -and
+            $html.Contains('--bg: #0f172a') -and $html.Contains('class="header"') -and
+            $html.Contains('id="recipient-details"') -and $html.Contains('Remediation successes')) $true `
+            'HTML must use the dashboard, navigation, dark palette, and responsive report structure'
 
         $emptyOutput = Join-Path $testOutput 'empty'
         Export-HrrReports -Records @() -Metadata $metadata -OutputPath $emptyOutput `

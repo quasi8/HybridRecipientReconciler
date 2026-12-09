@@ -20,6 +20,7 @@ function Get-HrrAdObjectMatch {
         $adCandidates = [System.Collections.Generic.List[object]]::new()
         foreach ($directoryObject in $DirectoryObjects) {
             $values = switch ($key.Name) {
+                'ExternalDirectoryObjectId' { @($directoryObject.ADExternalDirectoryObjectId, $directoryObject.Raw.'msDS-ExternalDirectoryObjectId') }
                 'PrimarySmtpAddress' { @($directoryObject.PrimarySmtpAddress, $directoryObject.Raw.mail, $directoryObject.Raw.proxyAddresses) }
                 'UserPrincipalName' { @($directoryObject.UserPrincipalName, $directoryObject.Raw.userPrincipalName) }
                 'Alias' { @($directoryObject.Alias, $directoryObject.Raw.mailNickname, $directoryObject.Raw.sAMAccountName) }
@@ -142,6 +143,7 @@ function Get-HrrProvisioningAssessment {
     }
     $record.AdRequiredObjectType = if ($handler) { $handler.AdKind } else { 'Existing AD object of a supported type' }
     $record.RecommendedExchangeAction = if ($handler) { $handler.Cmdlet } else { 'Manual Exchange recipient provisioning; recipient type is unsupported' }
+    $record.OnPremADExternalDirectoryObjectId = $adObject.ADExternalDirectoryObjectId
 
     if (-not $handler) {
         $record.AdProvisioningStatus = 'ExistingADAccountConflictingOrIncompatibleAttributes'
@@ -154,6 +156,10 @@ function Get-HrrProvisioningAssessment {
     $checks = [System.Collections.Generic.List[string]]::new()
     if ($Record.IdentityConflict) {
         $checks.Add("Recipient correlation is blocked by conflicting $($Record.IdentityConflict) values.")
+    }
+    if ($Record.Online.ExternalDirectoryObjectId -and $adObject.ADExternalDirectoryObjectId -and
+        $Record.Online.ExternalDirectoryObjectId -ne $adObject.ADExternalDirectoryObjectId) {
+        $checks.Add('The Exchange Online ExternalDirectoryObjectId conflicts with the AD msDS-ExternalDirectoryObjectId value.')
     }
     if ($match.MatchMethod -eq 'ADAlias') {
         $checks.Add('The AD match is based only on alias; a unique SMTP or UPN match is required for automatic provisioning.')
@@ -608,7 +614,8 @@ function Export-HrrReports {
         $csvPath = Join-Path $OutputPath "$base.csv"
         $columns = @(
             'DisplayName', 'Alias', 'PrimarySmtpAddress', 'UserPrincipalName', 'RecipientType',
-            'ExternalDirectoryObjectId', 'IsDirSynced', 'OnPremExchangeGuid', 'OnlineExchangeGuid',
+            'ExternalDirectoryObjectId', 'OnPremADExternalDirectoryObjectId', 'IsDirSynced',
+            'OnPremExchangeGuid', 'OnlineExchangeGuid',
             'OnPremRemoteRoutingAddress', 'OnlineRoutingAddress', 'OnlineExternalEmailAddress',
             'OnPremProxyAddresses', 'OnlineProxyAddresses', 'ProxyAddressDifferences',
             'MatchMethod', 'MatchConfidence', 'ProposedChanges', 'ReconciliationStatus',
@@ -643,7 +650,7 @@ function Export-HrrReports {
             Mode = $Metadata.Mode
             OnPremisesDiscovered = $Metadata.OnPremisesDiscovered
             ExchangeOnlineDiscovered = $Metadata.ExchangeOnlineDiscovered
-            Correlated = @($Records | Where-Object { $_.MatchMethod -and $_.MatchConfidence -ne 'Ambiguous' }).Count
+            Correlated = @($Records | Where-Object { $_.MatchConfidence -in @('High', 'Medium', 'Low') }).Count
             Matching = @($Records | Where-Object ReconciliationStatus -eq 'Match').Count
             WithDiscrepancies = @($Records | Where-Object ReconciliationStatus -eq 'Discrepancy').Count
             RemediationAttempts = $Metadata.RemediationAttempts
@@ -665,26 +672,119 @@ function Export-HrrReports {
         } | Sort-Object Name | ForEach-Object {
             [pscustomobject]@{ SynchronizationStatus = $_.Name; Count = $_.Count }
         })
-        $sections = foreach ($scenario in @($Records.DiscrepancyType | ForEach-Object { $_ } | Sort-Object -Unique)) {
+        $summaryCards = @(
+            [pscustomobject]@{ Label = 'On-premises'; Value = $summary.OnPremisesDiscovered; Sub = 'Recipients discovered'; Tone = 'cyan' }
+            [pscustomobject]@{ Label = 'Exchange Online'; Value = $summary.ExchangeOnlineDiscovered; Sub = 'Recipients discovered'; Tone = 'blue' }
+            [pscustomobject]@{ Label = 'Correlated'; Value = $summary.Correlated; Sub = 'High/medium/low confidence'; Tone = 'green' }
+            [pscustomobject]@{ Label = 'Matching'; Value = $summary.Matching; Sub = 'No detected discrepancies'; Tone = 'green' }
+            [pscustomobject]@{ Label = 'Discrepancies'; Value = $summary.WithDiscrepancies; Sub = 'Recipients require review'; Tone = 'orange' }
+            [pscustomobject]@{ Label = 'Remediation eligible'; Value = $summary.RemediationEligible; Sub = 'Passed current checks'; Tone = 'purple' }
+            [pscustomobject]@{ Label = 'Remediation attempts'; Value = $summary.RemediationAttempts; Sub = 'Authorized operations'; Tone = 'blue' }
+            [pscustomobject]@{ Label = 'Remediation successes'; Value = $summary.RemediationSuccesses; Sub = 'Verified operations'; Tone = 'green' }
+            [pscustomobject]@{ Label = 'Remediation failures'; Value = $summary.RemediationFailures; Sub = 'See audit log'; Tone = 'red' }
+        )
+        $cardsHtml = @($summaryCards | ForEach-Object {
+            $label = [System.Net.WebUtility]::HtmlEncode([string]$_.Label)
+            $value = [System.Net.WebUtility]::HtmlEncode([string]$_.Value)
+            $sub = [System.Net.WebUtility]::HtmlEncode([string]$_.Sub)
+            "<article class='card $($_.Tone)'><div class='label'>$label</div><div class='value'>$value</div><div class='sub'>$sub</div></article>"
+        }) -join "`n"
+        $navHtml = @(
+            '<a href="#summary">Dashboard</a>'
+            '<a href="#scenario-counts">Scenarios</a>'
+            '<a href="#recipient-types">Recipient types</a>'
+            '<a href="#sync-status">Synchronization</a>'
+            '<a href="#recipient-details">Recipient details</a>'
+        ) -join "`n"
+        $scenarioCountsHtml = if ($scenarioCounts.Count -gt 0) {
+            $scenarioCounts | ConvertTo-Html -Fragment
+        } else {
+            '<div class="alert alert-info">No reconciliation scenarios were reported.</div>'
+        }
+        $recipientTypeCountsHtml = if ($recipientTypeCounts.Count -gt 0) {
+            $recipientTypeCounts | ConvertTo-Html -Fragment
+        } else {
+            '<div class="alert alert-info">No recipient types were discovered.</div>'
+        }
+        $syncStatusCountsHtml = if ($syncStatusCounts.Count -gt 0) {
+            $syncStatusCounts | ConvertTo-Html -Fragment
+        } else {
+            '<div class="alert alert-info">No synchronization states were discovered.</div>'
+        }
+        $sections = [System.Collections.Generic.List[string]]::new()
+        foreach ($scenario in @($Records.DiscrepancyType | ForEach-Object { $_ } | Sort-Object -Unique)) {
             $scenarioRows = @($Records | Where-Object { $_.DiscrepancyType -contains $scenario } |
                 ForEach-Object { Get-HrrReportRow $_ })
             if ($scenarioRows.Count -gt 0) {
-                "<h2>$([System.Net.WebUtility]::HtmlEncode($scenario)) ($($scenarioRows.Count))</h2>"
-                ($scenarioRows | ConvertTo-Html -Fragment)
+                $safeScenario = [System.Net.WebUtility]::HtmlEncode([string]$scenario)
+                $scenarioId = 'scenario-' + ($scenario -replace '[^A-Za-z0-9_-]', '-')
+                $sections.Add("<section class='card scenario' id='$scenarioId'><h3 class='section-title'>$safeScenario <span class='count'>($($scenarioRows.Count))</span></h3>")
+                $sections.Add('<div class="table-wrap">')
+                $sections.Add(($scenarioRows | ConvertTo-Html -Fragment))
+                $sections.Add('</div></section>')
             }
         }
+        $style = @'
+:root {
+  --bg: #0f172a; --surface: #1e293b; --surface2: #334155; --border: #475569;
+  --text: #e2e8f0; --muted: #94a3b8; --accent: #3b82f6; --green: #22c55e;
+  --orange: #f97316; --red: #ef4444; --purple: #a855f7; --cyan: #06b6d4;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 'Segoe UI', system-ui, sans-serif; }
+.header { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 28px; background: linear-gradient(135deg,#1e3a5f 0%,#0f172a 100%); border-bottom: 1px solid var(--border); }
+.header h1 { margin: 0; font-size: 1.4rem; font-weight: 650; }
+.header h1 span { color: var(--cyan); }
+.meta { color: var(--muted); font-size: .85rem; }
+.nav { position: sticky; top: 75px; z-index: 2; display: flex; overflow-x: auto; gap: 4px; padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.nav a { flex: 0 0 auto; padding: 11px 14px; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; }
+.nav a:hover { color: var(--text); background: var(--surface2); border-bottom-color: var(--accent); }
+.container { max-width: 1500px; margin: auto; padding: 24px; }
+.section-title { margin: 0 0 16px; padding-bottom: 8px; border-bottom: 1px solid var(--border); font-size: 1.12rem; }
+.card-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 14px; margin-bottom: 24px; }
+.card { min-width: 0; padding: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.card .label { color: var(--muted); font-size: .76rem; letter-spacing: .06em; text-transform: uppercase; }
+.card .value { margin-top: 4px; font-size: 1.8rem; font-weight: 700; }
+.card .sub, .count { color: var(--muted); font-size: .84rem; }
+.card.green .value { color: var(--green); } .card.blue .value { color: var(--accent); }
+.card.orange .value { color: var(--orange); } .card.red .value { color: var(--red); }
+.card.purple .value { color: var(--purple); } .card.cyan .value { color: var(--cyan); }
+.report-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,420px),1fr)); gap: 16px; margin-bottom: 24px; }
+.report-grid .card { overflow: hidden; }
+.table-wrap { overflow-x: auto; margin: 0 -2px; }
+table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: auto; font-size: .84rem; }
+th { position: sticky; top: 122px; z-index: 1; background: var(--surface2); color: var(--text); text-align: left; white-space: nowrap; border-bottom: 2px solid var(--border); }
+th, td { padding: 9px 11px; vertical-align: top; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+tr:hover td { background: rgba(59,130,246,.08); }
+.scenario { margin: 18px 0; }
+.alert { padding: 14px 16px; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--cyan); border-radius: 6px; }
+footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px solid var(--border); font-size: .82rem; }
+@media (max-width: 680px) { .header { position: static; padding: 16px; } .nav { top: 0; padding: 0 8px; } .container { padding: 16px 10px; } }
+@media print { body { background: #fff; color: #111; } .header, .nav { position: static; background: #f2f5f9; color: #111; } .nav { display: none; } .card { break-inside: avoid; background: #fff; border-color: #bbb; } .card .label, .card .sub, .count, footer { color: #444; } table { min-width: 0; font-size: 8pt; } th { position: static; background: #e8eef5; color: #111; } th, td { border-color: #bbb; } .scenario { break-inside: avoid; } }
+'@
+        $executionIdHtml = [System.Net.WebUtility]::HtmlEncode([string]$Metadata.ExecutionId)
+        $modeHtml = [System.Net.WebUtility]::HtmlEncode([string]$Metadata.Mode)
+        $startedAtHtml = [System.Net.WebUtility]::HtmlEncode([string]$summary.StartedAtUtc)
         $html = @"
-<!doctype html>
-<html><head><meta charset="utf-8"><title>Hybrid Recipient Reconciliation</title>
-<style>body{font-family:Segoe UI,Arial,sans-serif;margin:2rem;color:#222}table{border-collapse:collapse;width:100%;margin-bottom:2rem}th,td{border:1px solid #bbb;padding:.4rem;text-align:left;overflow-wrap:anywhere}th{background:#e8eef5}h1,h2{color:#174a75}</style>
-</head><body><h1>Hybrid Recipient Reconciliation</h1>
-<h2>Executive summary</h2>$($summary | ConvertTo-Html -Fragment)
-<h2>Counts by scenario</h2>$($scenarioCounts | ConvertTo-Html -Fragment)
-<h2>Counts by recipient type</h2>$($recipientTypeCounts | ConvertTo-Html -Fragment)
-<h2>Counts by synchronization status</h2>$($syncStatusCounts | ConvertTo-Html -Fragment)
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hybrid Recipient Reconciliation</title><style>$style</style></head>
+<body>
+<header class="header"><h1><span>&#8644;</span> Hybrid Recipient Reconciliation</h1>
+<div class="meta">Generated $startedAtHtml &middot; Mode $modeHtml</div></header>
+<nav class="nav">$navHtml</nav>
+<main class="container">
+<section id="summary"><h2 class="section-title">Executive summary</h2><div class="card-grid">$cardsHtml</div></section>
+<div class="report-grid">
+<section class="card" id="scenario-counts"><h2 class="section-title">Counts by scenario</h2><div class="table-wrap">$scenarioCountsHtml</div></section>
+<section class="card" id="recipient-types"><h2 class="section-title">Counts by recipient type</h2><div class="table-wrap">$recipientTypeCountsHtml</div></section>
+<section class="card" id="sync-status"><h2 class="section-title">Counts by synchronization status</h2><div class="table-wrap">$syncStatusCountsHtml</div></section>
+</div>
+<section id="recipient-details"><h2 class="section-title">Recipient details</h2>
 $($sections -join "`n")
-<footer>Execution $($Metadata.ExecutionId) — started $($summary.StartedAtUtc) — $($Metadata.Mode)</footer>
-</body></html>
+</section>
+<footer>Execution $executionIdHtml &middot; Started $startedAtHtml &middot; $modeHtml</footer>
+</main></body></html>
 "@
         $htmlPath = Join-Path $OutputPath "$base.html"
         Set-Content -LiteralPath $htmlPath -Value $html -Encoding UTF8 -ErrorAction Stop

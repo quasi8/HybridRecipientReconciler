@@ -147,6 +147,7 @@ function ConvertTo-HrrSnapshot {
         PrimarySmtpAddress         = ConvertTo-HrrNormalizedString $smtpValue -Smtp
         UserPrincipalName          = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('UserPrincipalName', 'UPN'))
         ExternalDirectoryObjectId  = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('ExternalDirectoryObjectId'))
+        ADExternalDirectoryObjectId = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('msDS-ExternalDirectoryObjectId', 'ADExternalDirectoryObjectId'))
         ImmutableId                = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('ImmutableId', 'OnPremisesImmutableId', 'msDS-ConsistencyGuid'))
         ExchangeGuid               = $guid
         RemoteRoutingAddress       = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('RemoteRoutingAddress'))
@@ -197,7 +198,9 @@ function Get-HrrCorrelations {
         [AllowEmptyCollection()]
         [Parameter(Mandatory)][object[]]$OnPrem,
         [AllowEmptyCollection()]
-        [Parameter(Mandatory)][object[]]$Online
+        [Parameter(Mandatory)][object[]]$Online,
+        [AllowEmptyCollection()]
+        [object[]]$DirectoryObjects = @()
     )
 
     $results = [System.Collections.Generic.List[object]]::new()
@@ -215,6 +218,39 @@ function Get-HrrCorrelations {
                 $_.($key.Name) -and $_.($key.Name) -eq $key.Value
             })
             if ($matches.Count -eq 0) {
+                if ($key.Name -eq 'ExternalDirectoryObjectId') {
+                    $adIdMatches = @($DirectoryObjects | Where-Object {
+                        $_.ADExternalDirectoryObjectId -and
+                        $_.ADExternalDirectoryObjectId -eq $cloud.ExternalDirectoryObjectId
+                    })
+                    if ($adIdMatches.Count -gt 1) {
+                        $matchMethod = 'ADExternalDirectoryObjectId'
+                        $identityConflict = 'DuplicateADExternalDirectoryObjectId'
+                        break
+                    } elseif ($adIdMatches.Count -eq 1) {
+                        $adDn = $adIdMatches[0].DistinguishedName
+                        $adMatchedRecipients = @($OnPrem | Where-Object {
+                            $adDn -and $_.DistinguishedName -and $_.DistinguishedName -eq $adDn
+                        })
+                        if ($adMatchedRecipients.Count -gt 1) {
+                            $matchMethod = 'ADExternalDirectoryObjectId'
+                            $identityConflict = 'DuplicateADRecipientMapping'
+                            break
+                        } elseif ($adMatchedRecipients.Count -eq 1) {
+                            $candidate = $adMatchedRecipients[0]
+                            $conflict = Test-HrrStrongIdentityConflict -Left $cloud -Right $candidate
+                            if ($conflict) {
+                                $matchMethod = 'ADExternalDirectoryObjectId'
+                                $identityConflict = $conflict
+                                break
+                            }
+                            $candidate.ADExternalDirectoryObjectId = $adIdMatches[0].ADExternalDirectoryObjectId
+                            $candidates = @($candidate)
+                            $matchMethod = 'ADExternalDirectoryObjectId'
+                            break
+                        }
+                    }
+                }
                 continue
             }
             if ($matches.Count -gt 1) {
@@ -224,6 +260,23 @@ function Get-HrrCorrelations {
             }
 
             $candidate = $matches[0]
+            $adForCandidate = @($DirectoryObjects | Where-Object {
+                $_.DistinguishedName -and $candidate.DistinguishedName -and
+                $_.DistinguishedName -eq $candidate.DistinguishedName
+            })
+            if ($adForCandidate.Count -gt 1) {
+                $identityConflict = 'AmbiguousADObjectMapping'
+                break
+            }
+            if ($adForCandidate.Count -eq 1) {
+                $adExternalId = $adForCandidate[0].ADExternalDirectoryObjectId
+                if ($cloud.ExternalDirectoryObjectId -and $adExternalId -and
+                    $cloud.ExternalDirectoryObjectId -ne $adExternalId) {
+                    $identityConflict = 'ADExternalDirectoryObjectId'
+                    break
+                }
+                $candidate.ADExternalDirectoryObjectId = $adExternalId
+            }
             $conflict = Test-HrrStrongIdentityConflict -Left $cloud -Right $candidate
             if ($conflict) {
                 $identityConflict = $conflict
@@ -256,7 +309,7 @@ function Get-HrrCorrelations {
             $claimedOnPrem[$keyId] = $true
             $results.Add([pscustomobject]@{
                 Online = $cloud; OnPrem = $candidates[0]; MatchMethod = $matchMethod
-                MatchConfidence = if ($matchMethod -in @('ExternalDirectoryObjectId', 'ImmutableId')) { 'High' } elseif ($matchMethod -in @('PrimarySmtpAddress', 'UserPrincipalName', 'ExchangeGuid')) { 'Medium' } else { 'Low' }
+                MatchConfidence = if ($matchMethod -in @('ExternalDirectoryObjectId', 'ADExternalDirectoryObjectId', 'ImmutableId')) { 'High' } elseif ($matchMethod -in @('PrimarySmtpAddress', 'UserPrincipalName', 'ExchangeGuid')) { 'Medium' } else { 'Low' }
                 IdentityConflict = $null; Scenario = @()
             })
         } elseif ($candidates.Count -gt 1) {
@@ -266,8 +319,10 @@ function Get-HrrCorrelations {
                 Scenario = @('DuplicateOrAmbiguousMatch')
             })
         } else {
-            $scenario = if ($identityConflict -eq 'ExternalDirectoryObjectId') {
+            $scenario = if ($identityConflict -in @('ExternalDirectoryObjectId', 'ADExternalDirectoryObjectId')) {
                 @('ExternalDirectoryObjectIdMismatch', 'ManualInvestigationRequired')
+            } elseif ($identityConflict -like 'DuplicateAD*' -or $identityConflict -in @('DuplicateADRecipientMapping', 'AmbiguousADObjectMapping')) {
+                @('DuplicateOrAmbiguousMatch', 'ManualInvestigationRequired')
             } elseif ($identityConflict) {
                 @('ImmutableIdMismatch', 'ManualInvestigationRequired')
             } else {
@@ -423,6 +478,7 @@ function Compare-HrrPair {
         UserPrincipalName = $displayObject.UserPrincipalName
         RecipientType = $displayObject.RecipientTypeDetails
         ExternalDirectoryObjectId = $displayObject.ExternalDirectoryObjectId
+        OnPremADExternalDirectoryObjectId = $local.ADExternalDirectoryObjectId
         IsDirSynced = $cloud.IsDirSynced
         IdentityConflict = $Correlation.IdentityConflict
         OnPremExchangeGuid = $local.ExchangeGuid
@@ -458,7 +514,7 @@ function Compare-HrrPair {
 
 function Get-HrrLdapEscapedValue {
     param([Parameter(Mandatory)][string]$Value)
-    return $Value.Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29').Replace([char]0, '\00')
+    return $Value.Replace('\', '\5c').Replace('*', '\2a').Replace('(', '\28').Replace(')', '\29').Replace(([char]0).ToString(), '\00')
 }
 
 function Get-HrrReportRow {
@@ -471,6 +527,7 @@ function Get-HrrReportRow {
         UserPrincipalName = $Record.UserPrincipalName
         RecipientType = $Record.RecipientType
         ExternalDirectoryObjectId = $Record.ExternalDirectoryObjectId
+        OnPremADExternalDirectoryObjectId = $Record.OnPremADExternalDirectoryObjectId
         IsDirSynced = $Record.IsDirSynced
         OnPremExchangeGuid = $Record.OnPremExchangeGuid
         OnlineExchangeGuid = $Record.OnlineExchangeGuid
