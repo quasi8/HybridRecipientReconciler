@@ -223,9 +223,9 @@ function Get-HrrRecipientInventory {
             throw 'Get-EXORecipient is unavailable. Install ExchangeOnlineManagement V3 and connect to Exchange Online.'
         }
         $properties = @(
-            'ExternalDirectoryObjectId', 'UserPrincipalName', 'PrimarySmtpAddress',
+            'ExternalDirectoryObjectId', 'PrimarySmtpAddress',
             'Alias', 'ExchangeGuid', 'ExternalEmailAddress', 'EmailAddresses',
-            'RecipientType', 'RecipientTypeDetails', 'IsDirSynced'
+            'RecipientType', 'RecipientTypeDetails'
         )
         $recipients = @(Get-EXORecipient -ResultSize Unlimited -Properties $properties -ErrorAction Stop)
     } else {
@@ -241,6 +241,68 @@ function Get-HrrRecipientInventory {
             $ExcludedTypes -notcontains $snapshot.RecipientType) {
             $snapshot
         }
+    }
+}
+
+function Add-HrrExchangeOnlineUserAttributes {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]]$Recipients
+    )
+
+    if ($Recipients.Count -eq 0) { return }
+    if (-not (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue)) {
+        throw 'Get-ConnectionInformation is unavailable; cannot identify the Exchange Online Get-User command.'
+    }
+    $connections = @(Get-ConnectionInformation -ErrorAction Stop | Where-Object {
+        $_.State -eq 'Connected' -and $_.ConnectionUsedForInbuiltCmdlets -eq $true -and $_.IsEopSession -ne $true
+    })
+    if ($connections.Count -ne 1 -or -not $connections[0].ModuleName) {
+        throw 'Cannot uniquely identify the Exchange Online connection used by Get-EXORecipient.'
+    }
+    $moduleName = Split-Path -Path ([string]$connections[0].ModuleName) -Leaf
+    $commandName = 'Get-' + [string]$connections[0].ModulePrefix + 'User'
+    $getUser = Get-Command -Name "$moduleName\$commandName" -ErrorAction Stop
+    $users = @(& $getUser -ResultSize Unlimited -ErrorAction Stop)
+
+    $usersById = @{}
+    $duplicateUserIds = @{}
+    foreach ($user in $users) {
+        $id = ConvertTo-HrrNormalizedString (Get-HrrProperty $user @('ExternalDirectoryObjectId'))
+        if (-not $id) { continue }
+        if ($usersById.ContainsKey($id)) {
+            $duplicateUserIds[$id] = $true
+        } else {
+            $usersById[$id] = $user
+        }
+    }
+    $recipientIdCounts = @{}
+    foreach ($recipient in $Recipients) {
+        $id = $recipient.ExternalDirectoryObjectId
+        if ($id) {
+            if (-not $recipientIdCounts.ContainsKey($id)) { $recipientIdCounts[$id] = 0 }
+            $recipientIdCounts[$id]++
+        }
+    }
+    $ambiguousCount = 0
+    foreach ($recipient in $Recipients) {
+        $id = $recipient.ExternalDirectoryObjectId
+        if (-not $id -or -not $usersById.ContainsKey($id)) { continue }
+        if ($duplicateUserIds.ContainsKey($id) -or $recipientIdCounts[$id] -ne 1) {
+            $ambiguousCount++
+            continue
+        }
+        $user = $usersById[$id]
+        if (-not $recipient.UserPrincipalName) {
+            $recipient.UserPrincipalName = ConvertTo-HrrNormalizedString (Get-HrrProperty $user @('UserPrincipalName'))
+        }
+        if ($null -eq $recipient.IsDirSynced) {
+            $recipient.IsDirSynced = ConvertTo-HrrBoolean (Get-HrrProperty $user @('IsDirSynced'))
+        }
+    }
+    if ($ambiguousCount -gt 0) {
+        Write-Warning "Exchange Online user attributes were not merged for $ambiguousCount recipient(s) with duplicate external directory IDs."
     }
 }
 

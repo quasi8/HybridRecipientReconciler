@@ -26,7 +26,7 @@ Report mode is the default and is read-only. WhatIf mode reports planned changes
 - Exchange Online PowerShell V3 module (`ExchangeOnlineManagement`).
 - Exchange Management Shell session or a remote Exchange PowerShell endpoint.
 - Optional Active Directory PowerShell module. Without it, the module falls back to on-premises `Get-User` and `Get-Group` inventories. This fallback may not see unmail-enabled contacts or all AD object types, so use the AD module for authoritative missing-object decisions.
-- Read-only report execution requires Exchange recipient read access in both environments. AD lookup requires read access to the configured search base.
+- Read-only report execution requires Exchange recipient read access in both environments and Exchange Online `Get-User` access for UPN and synchronization metadata. AD lookup requires read access to the configured search base.
 - Remediation additionally requires appropriate on-premises Exchange RBAC to run the selected `Enable-*` / `Set-RemoteMailbox` commands against existing objects.
 - Exchange Online app-only authentication requires an appropriately registered app, certificate available to the process identity, Exchange application permissions, and tenant admin consent. Managed identity requires a supported host and Exchange configuration. Do not put credentials or private keys in source files or command-line arguments.
 

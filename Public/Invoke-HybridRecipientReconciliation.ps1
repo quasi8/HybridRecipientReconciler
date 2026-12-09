@@ -206,6 +206,16 @@ function Invoke-HybridRecipientReconciliation {
         } catch {
             $onlineError = $_.Exception.Message
         }
+        if (-not $onlineError -and $online.Count -gt 0) {
+            Write-Progress -Id $progressId -Activity $progressActivity `
+                -Status 'Retrieving Exchange Online user identity and synchronization attributes...' -PercentComplete 50
+            try {
+                Add-HrrExchangeOnlineUserAttributes -Recipients $online
+            } catch {
+                $onlineError = "User attribute lookup failed: $($_.Exception.Message)"
+                Write-Warning "Exchange Online recipients were retrieved, but $onlineError Remediation will be skipped."
+            }
+        }
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status ("Exchange Online discovery complete: {0} recipients." -f $online.Count) -PercentComplete 55
         $metadata.OnPremisesDiscovered = $onPrem.Count

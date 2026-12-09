@@ -301,7 +301,9 @@ function Assert-Equal {
         [CmdletBinding()]
         param([string]$ResultSize,[string[]]$Properties)
         if ($script:HrrMockOnlineFailure) { throw 'Mock Exchange Online retrieval failure.' }
-        return $script:HrrMockOnline
+        $unsupported = @($Properties | Where-Object { $_ -in @('UserPrincipalName', 'IsDirSynced') })
+        if ($unsupported.Count) { throw "Some of requested properties are not valid. InvalidProperties = $($unsupported -join ',')" }
+        return @($script:HrrMockOnline | Select-Object * -ExcludeProperty UserPrincipalName,IsDirSynced)
     }
     function Get-User {
         [CmdletBinding()]
@@ -312,6 +314,46 @@ function Assert-Equal {
         [CmdletBinding()]
         param([string]$ResultSize)
         return @()
+    }
+    $mockExoModule = New-Module -Name 'HrrMockExchangeOnline' -ScriptBlock {
+        $script:users = @(
+            [pscustomobject]@{
+                ExternalDirectoryObjectId = 'MATCHED-ID'
+                UserPrincipalName = 'MATCHED@example.com'
+                IsDirSynced = $true
+            }
+            [pscustomobject]@{
+                ExternalDirectoryObjectId = 'cloud-uid'
+                UserPrincipalName = 'alex@example.com'
+                IsDirSynced = $false
+            }
+        )
+        $script:fail = $false
+        function Get-User {
+            [CmdletBinding()]
+            param([string]$ResultSize)
+            if ($script:fail) { throw 'Mock Exchange Online user lookup failure.' }
+            return $script:users
+        }
+        function Get-AltUser {
+            [CmdletBinding()]
+            param([string]$ResultSize)
+            return $script:users
+        }
+        Export-ModuleMember -Function Get-User, Get-AltUser
+    }
+    Import-Module $mockExoModule -NoClobber
+    $script:HrrMockModulePrefix = ''
+    function Get-ConnectionInformation {
+        [CmdletBinding()]
+        param()
+        [pscustomobject]@{
+            State = 'Connected'
+            ConnectionUsedForInbuiltCmdlets = $true
+            ModuleName = '/mock/HrrMockExchangeOnline'
+            ModulePrefix = $script:HrrMockModulePrefix
+            IsEopSession = $false
+        }
     }
     $context = [pscustomobject]@{
         Tenant = 'example.onmicrosoft.com'
@@ -327,7 +369,21 @@ function Assert-Equal {
             -ReportFormat Both -OutputPath $integrationOutput -IncludeTimestamp:$false `
             -LogPath (Join-Path $integrationOutput 'audit.jsonl')
         Assert-Equal $integrationResult.Matching 1 'Public report flow must correlate matched recipients'
+        Assert-Equal $integrationResult.ExchangeOnlineDiscovered 1 'Public report flow must discover Exchange Online recipients'
         Assert-Equal $integrationResult.RetrievalErrorCount 0 'Public report flow must retain successful retrieval status'
+        Assert-Equal $integrationResult.Records[0].Online.UserPrincipalName 'matched@example.com' `
+            'Exchange Online UPN must be obtained from the active connection by external directory ID'
+        Assert-Equal $integrationResult.Records[0].Online.IsDirSynced $true `
+            'Exchange Online synchronization state must be obtained from the active connection'
+        $script:HrrMockModulePrefix = 'Alt'
+        try {
+            $prefixedSnapshots = @(Get-HrrRecipientInventory -Side ExchangeOnline)
+            Add-HrrExchangeOnlineUserAttributes -Recipients $prefixedSnapshots
+            Assert-Equal $prefixedSnapshots[0].UserPrincipalName 'matched@example.com' `
+                'The active connection prefix must select its Exchange Online user command'
+        } finally {
+            $script:HrrMockModulePrefix = ''
+        }
         Assert-Equal (Test-Path -LiteralPath (Join-Path $integrationOutput 'HybridRecipientReconciliation.html')) $true `
             'Public report flow must generate the HTML deliverable'
         Assert-Equal (Test-Path -LiteralPath (Join-Path $integrationOutput 'audit.jsonl')) $true `
@@ -336,6 +392,25 @@ function Assert-Equal {
             'Reconciliation must report discovery progress'
         Assert-Equal (@($script:HrrProgressEvents | Where-Object Completed).Count -gt 0) $true `
             'Reconciliation must complete its progress record'
+
+        $cloudGuidMismatch = $matchedOnline | Select-Object *
+        $cloudGuidMismatch.ExchangeGuid = '55555555-5555-5555-5555-555555555555'
+        & $mockExoModule { $script:users = @() }
+        $script:HrrMockOnline = @($cloudGuidMismatch)
+        $guidPreview = Invoke-HybridRecipientReconciliation -Context $context -Mode WhatIf `
+            -FixExchangeGuid -RemediationAuthority ExchangeOnline -ReportFormat CSV `
+            -OutputPath (Join-Path $integrationOutput 'unknown-sync') -LogPath ''
+        Assert-Equal $guidPreview.Records[0].RemediationStatus 'SkippedSynchronizationSafeguard' `
+            'Unknown synchronization state must block Exchange Online authoritative GUID repair'
+        Assert-Equal @($guidPreview.Records[0].PlannedActions).Count 0 `
+            'Unknown synchronization state must not produce a GUID repair action'
+        & $mockExoModule {
+            $script:users = @(
+                [pscustomobject]@{ ExternalDirectoryObjectId = 'matched-id'; UserPrincipalName = 'matched@example.com'; IsDirSynced = $true }
+                [pscustomobject]@{ ExternalDirectoryObjectId = 'cloud-uid'; UserPrincipalName = 'alex@example.com'; IsDirSynced = $false }
+            )
+        }
+        $script:HrrMockOnline = @($matchedOnline)
 
         $openLogPath = Join-Path $integrationOutput 'open-log.jsonl'
         Write-HrrJsonLog -Path $openLogPath -Event ([pscustomobject]@{ EventType = 'ExistingEvent' })
@@ -399,8 +474,53 @@ function Assert-Equal {
             'WhatIf must identify a suitable existing AD object'
         Assert-Equal $preview.Records[0].RemediationStatus 'WouldRemediate' `
             'WhatIf must preview the proposed Exchange enablement'
+        Assert-Equal $preview.Records[0].Online.IsDirSynced $false `
+            'A false synchronization state from Exchange Online must be preserved'
         Assert-Equal $preview.Records[0].PlannedActions[0].Changes.ExistingADObject `
             'CN=Alex,OU=Users,DC=example,DC=com' 'WhatIf must identify the exact existing AD object'
+
+        & $mockExoModule { $script:fail = $true }
+        try {
+            $failedUsers = Invoke-HybridRecipientReconciliation -Context $context -Mode WhatIf `
+                -CreateMissingOnPremObjects -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com' `
+                -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'failed-user-lookup') -LogPath '' `
+                -WarningAction SilentlyContinue
+            Assert-Equal $failedUsers.ExchangeOnlineDiscovered 1 'A user lookup failure must retain the recipient inventory'
+            Assert-Equal $failedUsers.RetrievalErrorCount 1 'A user lookup failure must be reported'
+            Assert-Equal $failedUsers.Records[0].RemediationStatus 'SkippedIncompleteInventory' `
+                'A user lookup failure must block remediation'
+        } finally {
+            & $mockExoModule { $script:fail = $false }
+        }
+
+        & $mockExoModule {
+            $script:users = @(
+                [pscustomobject]@{ ExternalDirectoryObjectId = 'cloud-uid'; UserPrincipalName = 'one@example.com'; IsDirSynced = $false }
+                [pscustomobject]@{ ExternalDirectoryObjectId = 'CLOUD-UID'; UserPrincipalName = 'two@example.com'; IsDirSynced = $true }
+            )
+        }
+        try {
+            $duplicateSnapshots = @(Get-HrrRecipientInventory -Side ExchangeOnline)
+            $duplicateWarnings = @(Add-HrrExchangeOnlineUserAttributes -Recipients $duplicateSnapshots 3>&1)
+            Assert-Equal ($null -eq $duplicateSnapshots[0].UserPrincipalName) $true `
+                'Duplicate user external IDs must not supply a UPN'
+            Assert-Equal ($null -eq $duplicateSnapshots[0].IsDirSynced) $true `
+                'Duplicate user external IDs must not supply a synchronization state'
+            Assert-Equal ($duplicateWarnings.Count -gt 0) $true 'Duplicate user IDs must be reported'
+        } finally {
+            & $mockExoModule {
+                $script:users = @(
+                    [pscustomobject]@{ ExternalDirectoryObjectId = 'matched-id'; UserPrincipalName = 'matched@example.com'; IsDirSynced = $true }
+                    [pscustomobject]@{ ExternalDirectoryObjectId = 'cloud-uid'; UserPrincipalName = 'alex@example.com'; IsDirSynced = $false }
+                )
+            }
+        }
+        $repeatedRecipientSnapshots = @(Get-HrrRecipientInventory -Side ExchangeOnline)
+        $repeatedRecipientSnapshots += @(Get-HrrRecipientInventory -Side ExchangeOnline)
+        $duplicateWarnings = @(Add-HrrExchangeOnlineUserAttributes -Recipients $repeatedRecipientSnapshots 3>&1)
+        Assert-Equal ($null -eq $repeatedRecipientSnapshots[0].IsDirSynced) $true `
+            'Duplicate recipient external IDs must not receive user attributes'
+        Assert-Equal ($duplicateWarnings.Count -gt 0) $true 'Duplicate recipient IDs must be reported'
 
         $script:HrrMockOnline = @([pscustomobject]@{
             ExternalDirectoryObjectId = 'matched-id'
@@ -564,6 +684,7 @@ Set-Content -LiteralPath '$notificationMarker' -Value `$ExecutionSummary.Status
             Set-Item Function:\Get-Recipient -Value $recipientFunction
         }
     } finally {
+        Remove-Module -ModuleInfo $mockExoModule -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $integrationOutput) {
             Remove-Item -LiteralPath $integrationOutput -Recurse -Force
         }

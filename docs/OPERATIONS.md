@@ -4,7 +4,7 @@
 
 1. Install ExchangeOnlineManagement V3 on the execution host and confirm that the selected cloud environment is supported by that installed version.
 2. For on-premises Exchange, run in Exchange Management Shell or grant remoting access to the configured endpoint.
-3. Grant read-only access for report mode to `Get-Recipient`/`Get-EXORecipient` and, when used, read access to the selected AD search base.
+3. Grant read-only access for report mode to on-premises `Get-Recipient`, Exchange Online `Get-EXORecipient` and `Get-User`, and, when used, read access to the selected AD search base.
 4. Grant only the Exchange RBAC roles needed for the specific `Enable-*`, `Set-RemoteMailbox`, and verification commands. Do not grant AD object creation rights for this module; it does not create AD objects.
 5. For certificate app-only Exchange Online access, register the application, grant the Exchange application permission required by the tenant's admin model, upload/admin-consent the certificate public key, and make the private key readable only by the scheduled execution identity. Follow current Microsoft deployment guidance for the installed module and cloud.
 6. For managed identity, use a supported Azure host and configure the identity and Exchange application access in that tenant.
@@ -57,6 +57,7 @@ Reconciliation displays stage-based progress in interactive PowerShell hosts. If
 
 - The initial release supports one Exchange organization, one AD forest, and one tenant. It does not configure multi-forest or multi-organization connections.
 - Identity correlation is deterministic and conservative; source-anchor properties not exposed as comparable values cannot establish a match.
+- Exchange Online `UserPrincipalName` and `IsDirSynced` are obtained from the active connection's `Get-User` and merged only on unique external directory IDs. They may remain unavailable for non-user recipients or unmatched IDs; GUID repair that requires a known cloud-only state is then skipped. A failed user lookup is reported and blocks remediation.
 - Automatic routing-domain discovery only accepts a unique `*.mail.onmicrosoft.com`, `.us`, `.de`, or `.cn` domain found on the cloud recipient. Configure the routing domain explicitly for alternate accepted domains or ambiguous tenants.
 - Exchange Online recipient attribute writes are not implemented. Synchronized changes must be corrected on-premises or reviewed manually.
 - GUID conflict resolution is intentionally conservative; `Automatic` skips uncertain conflicts. The current supported GUID repair writes the selected Exchange Online GUID to an existing on-premises remote mailbox only when `-RemediationAuthority ExchangeOnline` is selected.
