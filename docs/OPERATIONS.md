@@ -32,6 +32,8 @@ An optional local script can receive failure summaries through `-FailureNotifica
 
 The log file can contain personal/business directory attributes and should be ACL-protected, retained, and disposed of under the organization's audit policy. The report directory should receive equivalent protection.
 
+Reconciliation displays stage-based progress in interactive PowerShell hosts. If Exchange Management Shell cmdlets are unavailable but an open `Microsoft.Exchange` PSSession exists, the module imports temporary command proxies and leaves the underlying session open. If neither is available and no endpoint URI is configured, it warns and continues with an incomplete on-premises inventory so Exchange Online results can still be reported. Results from either side are not proof that a counterpart is missing when an inventory failed; remediation is skipped until both inventories succeed. JSONL appends coordinate writers and retry transient sharing violations; a persistent exclusive file lock remains an explicit logging error.
+
 ## Rollback and recovery
 
 - Review the recorded original value before attempting rollback. The audit record is evidence, not an automatic rollback script.

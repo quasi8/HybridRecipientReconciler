@@ -129,6 +129,8 @@ function Invoke-HybridRecipientReconciliation {
     $effectiveRouting = [bool]($FixRemoteRoutingAddress -or $FixAll)
     $executionId = [guid]::NewGuid().ToString()
     $startedAt = [DateTime]::UtcNow
+    $progressId = 1
+    $progressActivity = 'Hybrid recipient reconciliation'
     $notificationAttempted = $false
     $ownedContext = $false
     $connectionContext = $Context
@@ -156,6 +158,8 @@ function Invoke-HybridRecipientReconciliation {
     }
 
     try {
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Preparing Exchange connections...' -PercentComplete 5
         if (-not $connectionContext) {
             if (-not $Tenant) {
                 throw 'Tenant is required unless an established -Context is supplied.'
@@ -171,6 +175,7 @@ function Invoke-HybridRecipientReconciliation {
                 OnPremisesAuthentication = $OnPremisesAuthentication
                 OnPremisesCredential = $OnPremisesCredential
                 OnPremisesSession = $null
+                OnPremisesProxyModule = $null
                 PreExistingExchangeOnlineConnectionIds = @()
                 ExchangeOnlineConnectionIds = @()
                 OwnedOnPremises = $false
@@ -178,20 +183,31 @@ function Invoke-HybridRecipientReconciliation {
                 OnPremisesConnected = $false
                 ExchangeOnlineConnected = $false
             }
-            Connect-HrrEnvironment -Configuration $connectionContext -Context $connectionContext
             $ownedContext = $true
+            Connect-HrrEnvironment -Configuration $connectionContext -Context $connectionContext
+        } else {
+            Write-Progress -Id $progressId -Activity $progressActivity `
+                -Status 'Using the supplied Exchange connection context...' -PercentComplete 12
         }
 
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Discovering on-premises Exchange recipients...' -PercentComplete 20
         try {
             $onPrem = @(Get-HrrRecipientInventory -Side OnPremises -ExcludedTypes $ExcludeOnPremisesDiscoveryType)
         } catch {
             $onPremError = $_.Exception.Message
         }
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status ("On-premises discovery complete: {0} recipients." -f $onPrem.Count) -PercentComplete 35
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Discovering Exchange Online recipients...' -PercentComplete 40
         try {
             $online = @(Get-HrrRecipientInventory -Side ExchangeOnline -ExcludedTypes $ExcludeExchangeOnlineDiscoveryType)
         } catch {
             $onlineError = $_.Exception.Message
         }
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status ("Exchange Online discovery complete: {0} recipients." -f $online.Count) -PercentComplete 55
         $metadata.OnPremisesDiscovered = $onPrem.Count
         $metadata.ExchangeOnlineDiscovered = $online.Count
         $compareOnPrem = @($onPrem | Where-Object { -not (Test-HrrTypeExcluded $_ $ExcludeComparisonType) })
@@ -199,6 +215,8 @@ function Invoke-HybridRecipientReconciliation {
         $directoryInventoryLoadedForCorrelation = $false
         $directoryCommandAvailable = [bool](Get-Command Get-ADObject -ErrorAction SilentlyContinue)
         if ($directoryCommandAvailable -and $compareOnline.Count -gt 0) {
+            Write-Progress -Id $progressId -Activity $progressActivity `
+                -Status 'Looking up optional Active Directory identifiers...' -PercentComplete 60
             try {
                 $directory = Get-HrrDirectoryInventory -Online $compareOnline `
                     -DomainController $DomainController -SearchBase $SearchBase
@@ -207,9 +225,20 @@ function Invoke-HybridRecipientReconciliation {
             }
             $directoryInventoryLoadedForCorrelation = $true
         }
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Correlating recipient identities and comparing attributes...' -PercentComplete 68
         $correlations = @(Get-HrrCorrelations -OnPrem $compareOnPrem -Online $compareOnline `
             -DirectoryObjects @($directory.Objects))
+        $correlationIndex = 0
+        $correlationTotal = $correlations.Count
         foreach ($correlation in $correlations) {
+            $correlationIndex++
+            if ($correlationIndex -eq 1 -or $correlationIndex -eq $correlationTotal -or $correlationIndex % 100 -eq 0) {
+                $correlationPercent = 68 + [int](12 * $correlationIndex / [Math]::Max(1, $correlationTotal))
+                Write-Progress -Id $progressId -Activity $progressActivity `
+                    -Status ("Comparing recipients {0} of {1}..." -f $correlationIndex, $correlationTotal) `
+                    -PercentComplete $correlationPercent
+            }
             $record = Compare-HrrPair $correlation
             if ((Test-HrrTypeExcluded $(if ($record.Online) { $record.Online } else { $record.OnPrem }) $ExcludeComparisonType)) {
                 Add-HrrRecordScenario $record 'ExcludedFromComparison'
@@ -244,6 +273,8 @@ function Invoke-HybridRecipientReconciliation {
 
         $onlineOnly = @($records | Where-Object { $_.Online -and -not $_.OnPrem })
         if ($onlineOnly.Count -gt 0 -and -not $directoryInventoryLoadedForCorrelation) {
+            Write-Progress -Id $progressId -Activity $progressActivity `
+                -Status 'Assessing existing AD objects for cloud-only recipients...' -PercentComplete 82
             try {
                 $directory = Get-HrrDirectoryInventory -Online @($onlineOnly.Online) `
                     -DomainController $DomainController -SearchBase $SearchBase
@@ -254,8 +285,24 @@ function Invoke-HybridRecipientReconciliation {
             $directory = [pscustomobject]@{ Available = $true; Objects = @(); Source = 'NotRequired'; Error = $null }
         }
 
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Planning and validating requested remediation...' -PercentComplete 84
+        $assessmentIndex = 0
         foreach ($record in $records) {
+            $assessmentIndex++
+            if ($assessmentIndex -eq 1 -or $assessmentIndex -eq $records.Count -or $assessmentIndex % 100 -eq 0) {
+                $assessmentPercent = 84 + [int](4 * $assessmentIndex / [Math]::Max(1, $records.Count))
+                Write-Progress -Id $progressId -Activity $progressActivity `
+                    -Status ("Evaluating recipients {0} of {1}..." -f $assessmentIndex, $records.Count) `
+                    -PercentComplete $assessmentPercent
+            }
             if ($record.DiscrepancyType -contains 'ExcludedFromComparison') {
+                continue
+            }
+            if (($onPremError -or $onlineError) -and ($record.Online -or $record.OnPrem)) {
+                $record.RemediationEligible = $false
+                $record.RemediationStatus = 'SkippedIncompleteInventory'
+                $record.RemediationChecks = @($record.RemediationChecks + 'Both Exchange inventories must be complete before remediation can be assessed.')
                 continue
             }
             if ($record.Online -and -not $record.OnPrem) {
@@ -382,6 +429,8 @@ function Invoke-HybridRecipientReconciliation {
             }
         }
 
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Executing or previewing authorized actions...' -PercentComplete 89
         foreach ($record in $records) {
             foreach ($plannedAction in @($record.PlannedActions)) {
                 if ($Mode -eq 'WhatIf') {
@@ -442,6 +491,8 @@ function Invoke-HybridRecipientReconciliation {
         $metadata.Discrepancies = @($records | Where-Object ReconciliationStatus -eq 'Discrepancy').Count
         $retrievalErrorCount = @(@($onPremError, $onlineError) | Where-Object { $_ }).Count
         $adLookupFailureCount = @($records | Where-Object { $_.DiscrepancyType -contains 'ADLookupUnavailable' }).Count
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Writing audit events and generating reports...' -PercentComplete 94
         $summaryLevel = if ($metadata.RemediationFailures -gt 0) { 'Error' } elseif ($retrievalErrorCount -gt 0 -or $adLookupFailureCount -gt 0) { 'Warning' } else { 'Information' }
         if ($LogPath) {
             if (Test-HrrLogLevel -ConfiguredLevel $LogLevel -EventLevel $summaryLevel) {
@@ -518,6 +569,8 @@ function Invoke-HybridRecipientReconciliation {
         $reportFiles = Export-HrrReports -Records $reportRecords -Metadata ([pscustomobject]$metadata) `
             -OutputPath $OutputPath -Format $ReportFormat -SeparateScenarioCsv:$SeparateScenarioCsv `
             -IncludeTimestamp:$IncludeTimestamp
+        Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Reports generated.' -PercentComplete 100
         if ($FailureNotificationScript -and
             ($metadata.RemediationFailures -gt 0 -or $retrievalErrorCount -gt 0 -or $adLookupFailureCount -gt 0)) {
             $notification = [pscustomobject]@{
@@ -583,6 +636,7 @@ function Invoke-HybridRecipientReconciliation {
         }
         throw
     } finally {
+        Write-Progress -Id $progressId -Activity $progressActivity -Completed
         if ($ownedContext) {
             Disconnect-HrrEnvironment -Context $connectionContext
         }

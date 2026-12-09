@@ -38,6 +38,7 @@ function Connect-HybridRecipientEnvironment {
         OnPremisesAuthentication = $OnPremisesAuthentication
         OnPremisesCredential = $OnPremisesCredential
         OnPremisesSession = $null
+        OnPremisesProxyModule = $null
         PreExistingExchangeOnlineConnectionIds = @()
         ExchangeOnlineConnectionIds = @()
         OwnedOnPremises = $false

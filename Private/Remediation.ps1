@@ -546,11 +546,75 @@ function Write-HrrJsonLog {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][object]$Event
     )
-    $directory = Split-Path -Parent $Path
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $directory = Split-Path -Parent $fullPath
     if ($directory -and -not (Test-Path -LiteralPath $directory)) {
         New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null
     }
-    $Event | ConvertTo-Json -Depth 8 -Compress | Add-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop
+    $serializedEvent = $Event | ConvertTo-Json -Depth 8 -Compress
+    $mutexPath = $fullPath
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        $mutexPath = $mutexPath.ToUpperInvariant()
+    }
+    $hashAlgorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $pathHash = [System.BitConverter]::ToString(
+            $hashAlgorithm.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($mutexPath))
+        ).Replace('-', '')
+    } finally {
+        $hashAlgorithm.Dispose()
+    }
+
+    $mutex = [System.Threading.Mutex]::new($false, "HybridRecipientReconciler_Log_$pathHash")
+    $ownsMutex = $false
+    $stream = $null
+    $writer = $null
+    try {
+        try {
+            $ownsMutex = $mutex.WaitOne([TimeSpan]::FromSeconds(30))
+        } catch [System.Threading.AbandonedMutexException] {
+            $ownsMutex = $true
+        }
+        if (-not $ownsMutex) {
+            throw "Timed out waiting to write to JSONL log '$fullPath'."
+        }
+
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            try {
+                $stream = [System.IO.File]::Open(
+                    $fullPath,
+                    [System.IO.FileMode]::Append,
+                    [System.IO.FileAccess]::Write,
+                    [System.IO.FileShare]::ReadWrite
+                )
+                break
+            } catch [System.IO.IOException] {
+                if ($attempt -eq 4) {
+                    throw "Unable to append to JSONL log '$fullPath' after retries: $($_.Exception.Message)"
+                }
+                Start-Sleep -Milliseconds (100 * ($attempt + 1))
+            }
+        }
+        $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
+        $writer.WriteLine($serializedEvent)
+        $writer.Flush()
+    } finally {
+        try {
+            if ($writer) {
+                $writer.Dispose()
+            } elseif ($stream) {
+                $stream.Dispose()
+            }
+        } finally {
+            try {
+                if ($ownsMutex) {
+                    $mutex.ReleaseMutex()
+                }
+            } finally {
+                $mutex.Dispose()
+            }
+        }
+    }
 }
 
 function Test-HrrLogLevel {

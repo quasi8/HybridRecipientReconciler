@@ -96,8 +96,42 @@ function Connect-HrrOnPremisesExchange {
         $Context.OnPremisesConnected = $true
         return
     }
+
+    $existingExchangeSessions = @()
+    if (Get-Command Get-PSSession -ErrorAction SilentlyContinue) {
+        $existingExchangeSessions = @(Get-PSSession -State Open -ErrorAction SilentlyContinue |
+            Where-Object { $_.ConfigurationName -eq 'Microsoft.Exchange' })
+    }
+    if ($existingExchangeSessions.Count -gt 1 -and -not $Configuration.OnPremisesExchangeUri) {
+        throw 'Multiple open Exchange Management Shell sessions were found. Specify OnPremisesExchangeUri to select an endpoint.'
+    }
+    if ($existingExchangeSessions.Count -gt 0 -and -not $Configuration.OnPremisesExchangeUri) {
+        $session = $existingExchangeSessions[0]
+        $commands = @(
+            'Get-Recipient', 'Get-User', 'Get-Group', 'Get-RemoteMailbox',
+            'Enable-RemoteMailbox', 'Set-RemoteMailbox',
+            'Enable-MailUser', 'Set-MailUser',
+            'Enable-MailContact', 'Set-MailContact',
+            'Enable-DistributionGroup', 'Set-DistributionGroup'
+        )
+        $proxyModule = Import-PSSession -Session $session -CommandName $commands `
+            -DisableNameChecking -AllowClobber -ErrorAction Stop
+        if (-not (Get-Command Get-Recipient -ErrorAction SilentlyContinue)) {
+            Remove-Module -ModuleInfo $proxyModule -Force -ErrorAction SilentlyContinue
+            throw 'The open Exchange Management Shell session did not expose Get-Recipient.'
+        }
+        if (-not $Context.PSObject.Properties['OnPremisesProxyModule']) {
+            $Context | Add-Member -NotePropertyName OnPremisesProxyModule -NotePropertyValue $null
+        }
+        $Context.OnPremisesProxyModule = $proxyModule
+        $Context.OnPremisesSession = $session
+        $Context.OnPremisesConnected = $true
+        return
+    }
     if (-not $Configuration.OnPremisesExchangeUri) {
-        throw 'OnPremisesExchangeUri is required when Exchange Management Shell cmdlets are not already available.'
+        $Context.OnPremisesConnected = $false
+        Write-Warning 'Exchange Management Shell cmdlets and an open Exchange session are unavailable. Continuing with an incomplete on-premises inventory; provide OnPremisesExchangeUri to connect.'
+        return
     }
     $connectionUri = [uri]$Configuration.OnPremisesExchangeUri
     if (-not $connectionUri.IsAbsoluteUri -or $connectionUri.Scheme -ne 'https') {
@@ -163,6 +197,13 @@ function Disconnect-HrrEnvironment {
             Remove-PSSession -Session $Context.OnPremisesSession -ErrorAction Stop
         } catch {
             Write-Warning "Unable to remove the module-created on-premises Exchange session: $($_.Exception.Message)"
+        }
+    }
+    if ($Context.PSObject.Properties['OnPremisesProxyModule'] -and $Context.OnPremisesProxyModule) {
+        try {
+            Remove-Module -ModuleInfo $Context.OnPremisesProxyModule -Force -ErrorAction Stop
+        } catch {
+            Write-Warning "Unable to remove the temporary Exchange command proxies: $($_.Exception.Message)"
         }
     }
 }

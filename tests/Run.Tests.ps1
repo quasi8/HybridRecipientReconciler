@@ -11,6 +11,25 @@ function Assert-Equal {
 }
 
 & $module {
+    $script:HrrProgressEvents = [System.Collections.Generic.List[object]]::new()
+    function Write-Progress {
+        [CmdletBinding()]
+        param(
+            [int]$Id,
+            [string]$Activity,
+            [string]$Status,
+            [int]$PercentComplete,
+            [switch]$Completed
+        )
+        $script:HrrProgressEvents.Add([pscustomobject]@{
+            Id = $Id
+            Activity = $Activity
+            Status = $Status
+            PercentComplete = $PercentComplete
+            Completed = [bool]$Completed
+        })
+    }
+
     function New-TestRecipient {
         param(
             [string]$Side,
@@ -313,6 +332,55 @@ function Assert-Equal {
             'Public report flow must generate the HTML deliverable'
         Assert-Equal (Test-Path -LiteralPath (Join-Path $integrationOutput 'audit.jsonl')) $true `
             'Public report flow must create structured audit events'
+        Assert-Equal (@($script:HrrProgressEvents | Where-Object Status -eq 'Discovering on-premises Exchange recipients...').Count -gt 0) $true `
+            'Reconciliation must report discovery progress'
+        Assert-Equal (@($script:HrrProgressEvents | Where-Object Completed).Count -gt 0) $true `
+            'Reconciliation must complete its progress record'
+
+        $openLogPath = Join-Path $integrationOutput 'open-log.jsonl'
+        Write-HrrJsonLog -Path $openLogPath -Event ([pscustomobject]@{ EventType = 'ExistingEvent' })
+        $openLog = [System.IO.File]::Open(
+            $openLogPath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::ReadWrite
+        )
+        try {
+            Write-HrrJsonLog -Path $openLogPath -Event ([pscustomobject]@{
+                EventType = 'OpenFileRegression'
+                ExecutionId = 'offline-test'
+            })
+        } finally {
+            $openLog.Dispose()
+        }
+        $openLogEvents = @(Get-Content -LiteralPath $openLogPath | ForEach-Object { $_ | ConvertFrom-Json })
+        Assert-Equal ($openLogEvents.EventType -join ',') 'ExistingEvent,OpenFileRegression' `
+            'JSONL logging must append to a nonempty file while it is open for shared access'
+        $previousLocation = Get-Location
+        try {
+            Set-Location -LiteralPath $integrationOutput
+            Write-HrrJsonLog -Path 'relative-audit.jsonl' -Event ([pscustomobject]@{ EventType = 'RelativePath' })
+            Write-HrrJsonLog -Path 'relative-audit.jsonl' -Event ([pscustomobject]@{ EventType = 'SecondAppend' })
+        } finally {
+            Set-Location -LiteralPath $previousLocation.Path
+        }
+        $relativeEvents = @(Get-Content -LiteralPath (Join-Path $integrationOutput 'relative-audit.jsonl') |
+            ForEach-Object { $_ | ConvertFrom-Json })
+        Assert-Equal ($relativeEvents.EventType -join ',') 'RelativePath,SecondAppend' `
+            'Repeated writes must append valid JSONL at a PowerShell-relative path'
+        $lockedLog = [System.IO.File]::Open($openLogPath, [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            $lockError = $null
+            try {
+                Write-HrrJsonLog -Path $openLogPath -Event ([pscustomobject]@{ EventType = 'Locked' })
+            } catch {
+                $lockError = $_.Exception.Message
+            }
+            Assert-Equal ([bool]$lockError) $true 'An exclusive log lock must produce an explicit error'
+        } finally {
+            $lockedLog.Dispose()
+        }
 
         $excludedResult = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
             -ExcludeComparisonType UserMailbox -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'excluded') `
@@ -375,6 +443,7 @@ Set-Content -LiteralPath '$notificationMarker' -Value `$ExecutionSummary.Status
         Assert-Equal (Get-Content -LiteralPath $notificationMarker -Raw).Trim() 'CompletedWithErrors' `
             'Failure notification must run after a recoverable retrieval failure'
         $executionFailed = $false
+        $script:HrrProgressEvents.Clear()
         try {
             Invoke-HybridRecipientReconciliation -FailureNotificationScript $notificationScript `
                 -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'execution-failed') -LogPath '' | Out-Null
@@ -382,8 +451,118 @@ Set-Content -LiteralPath '$notificationMarker' -Value `$ExecutionSummary.Status
             $executionFailed = $_.Exception.Message -like '*Tenant is required*'
         }
         Assert-Equal $executionFailed $true 'A fatal configuration error must still fail the invocation'
+        Assert-Equal (@($script:HrrProgressEvents | Where-Object Completed).Count -gt 0) $true `
+            'A failed reconciliation must complete its progress record'
         Assert-Equal (Get-Content -LiteralPath $notificationMarker -Raw).Trim() 'ExecutionFailed' `
             'Failure notification must run for an unhandled execution error'
+
+        $recipientFunction = (Get-Command Get-Recipient -ErrorAction Stop).ScriptBlock
+        Remove-Item Function:\Get-Recipient -ErrorAction Stop
+        $script:HrrSavedRecipientFunction = $recipientFunction
+        $script:HrrExistingExchangeSession = [pscustomobject]@{
+            ConfigurationName = 'Microsoft.Exchange'
+            Id = 123
+        }
+        $script:HrrExistingSessionRemoved = $false
+        $script:HrrProxyModuleRemoved = $false
+        function Get-PSSession {
+            [CmdletBinding()]
+            param([string]$State)
+            return @($script:HrrExistingExchangeSession)
+        }
+        function Import-PSSession {
+            [CmdletBinding()]
+            param(
+                [object]$Session,
+                [string[]]$CommandName,
+                [switch]$DisableNameChecking,
+                [switch]$AllowClobber
+            )
+            Set-Item Function:\script:Get-Recipient -Value $script:HrrSavedRecipientFunction
+            return [pscustomobject]@{ Name = 'MockExchangeProxyModule' }
+        }
+        function Remove-PSSession {
+            [CmdletBinding()]
+            param([object]$Session)
+            $script:HrrExistingSessionRemoved = $true
+        }
+        function Remove-Module {
+            [CmdletBinding()]
+            param([object]$ModuleInfo,[switch]$Force)
+            $script:HrrProxyModuleRemoved = $true
+        }
+        try {
+            $sessionContext = [pscustomobject]@{
+                OnPremisesConnected = $false
+                OnPremisesSession = $null
+                OnPremisesProxyModule = $null
+                OwnedOnPremises = $false
+                OwnedExchangeOnline = $false
+                PreExistingExchangeOnlineConnectionIds = @()
+                ExchangeOnlineConnectionIds = @()
+            }
+            Connect-HrrOnPremisesExchange -Configuration ([pscustomobject]@{
+                OnPremisesExchangeUri = $null
+            }) -Context $sessionContext
+            Assert-Equal $sessionContext.OnPremisesConnected $true `
+                'An open Exchange Management Shell session must be reused without an endpoint URI'
+            Assert-Equal ((Get-Command Get-Recipient -ErrorAction SilentlyContinue) -ne $null) $true `
+                'Reusing an Exchange Management Shell session must expose recipient cmdlets'
+            Disconnect-HrrEnvironment -Context $sessionContext
+            Assert-Equal $script:HrrExistingSessionRemoved $false `
+                'Disconnecting temporary proxies must not remove the user-owned Exchange session'
+            Assert-Equal $script:HrrProxyModuleRemoved $true `
+                'Disconnecting must remove the temporary command proxies'
+        } finally {
+            Remove-Item Function:\script:Get-Recipient -ErrorAction SilentlyContinue
+            Remove-Item Function:\Get-PSSession, Function:\Import-PSSession, `
+                Function:\Remove-PSSession, Function:\Remove-Module -ErrorAction SilentlyContinue
+            Set-Item Function:\Get-Recipient -Value $recipientFunction
+        }
+
+        $recipientFunction = (Get-Command Get-Recipient -ErrorAction Stop).ScriptBlock
+        Remove-Item Function:\Get-Recipient -ErrorAction Stop
+        function Get-PSSession {
+            [CmdletBinding()]
+            param([string]$State)
+            return @()
+        }
+        try {
+            $partialContext = [pscustomobject]@{
+                Tenant = 'example.onmicrosoft.com'
+                CloudEnvironment = 'Commercial'
+                AuthenticationMethod = 'Interactive'
+                OnPremisesExchangeUri = $null
+                OnPremisesConnected = $false
+                ExchangeOnlineConnected = $true
+            }
+            $connectionConfiguration = [pscustomobject]@{ OnPremisesExchangeUri = $null }
+            $connectionWarnings = @(Connect-HrrOnPremisesExchange -Configuration $connectionConfiguration `
+                -Context $partialContext 3>&1)
+            Assert-Equal $partialContext.OnPremisesConnected $false `
+                'Missing on-premises cmdlets and endpoints must leave the on-premises context disconnected'
+            Assert-Equal ($connectionWarnings.Count -gt 0) $true `
+                'Missing on-premises connectivity must explain that inventory will be incomplete'
+            $partialRun = Invoke-HybridRecipientReconciliation -Context $partialContext -Mode Report `
+                -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'partial-inventory') `
+                -IncludeTimestamp:$false -LogPath ''
+            Assert-Equal $partialRun.RetrievalErrorCount 1 `
+                'Unavailable on-premises recipient cmdlets must be surfaced as a partial-inventory error'
+            Assert-Equal (Test-Path -LiteralPath (Join-Path $integrationOutput 'partial-inventory/HybridRecipientReconciliation.csv')) $true `
+                'An on-premises retrieval error must not prevent the Exchange Online report from being generated'
+            $script:HrrMockOnline = @($onlineForProvisioning.Raw)
+            $partialPreview = Invoke-HybridRecipientReconciliation -Context $partialContext -Mode WhatIf `
+                -CreateMissingOnPremObjects -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com' `
+                -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'partial-preview') -LogPath ''
+            $partialRecipient = @($partialPreview.Records | Where-Object Online)[0]
+            Assert-Equal $partialRecipient.RemediationStatus 'SkippedIncompleteInventory' `
+                'An incomplete inventory must block provisioning even when an existing AD object is eligible'
+            Assert-Equal @($partialRecipient.PlannedActions).Count 0 `
+                'An incomplete inventory must not generate a provisioning action'
+        } finally {
+            Remove-Item Function:\Get-PSSession -ErrorAction SilentlyContinue
+            Set-Item Function:\Get-Recipient -Value $recipientFunction
+        }
     } finally {
         if (Test-Path -LiteralPath $integrationOutput) {
             Remove-Item -LiteralPath $integrationOutput -Recurse -Force
