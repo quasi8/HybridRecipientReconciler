@@ -650,6 +650,44 @@ function Export-HrrCsvRows {
     $Rows | Export-Csv @parameters
 }
 
+function ConvertTo-HrrCountTable {
+    param(
+        [Parameter(Mandatory)][object[]]$Rows,
+        [Parameter(Mandatory)][string]$LabelProperty
+    )
+
+    $header = [System.Net.WebUtility]::HtmlEncode($LabelProperty)
+    $tableRows = foreach ($row in $Rows) {
+        $label = [System.Net.WebUtility]::HtmlEncode([string]$row.$LabelProperty)
+        $count = [System.Net.WebUtility]::HtmlEncode([string]$row.Count)
+        "<tr><td>$label</td><td>$count</td></tr>"
+    }
+    return "<table><thead><tr><th scope='col'>$header</th><th scope='col'>Count</th></tr></thead><tbody>$($tableRows -join '')</tbody></table>"
+}
+
+function ConvertTo-HrrDetailTable {
+    param([Parameter(Mandatory)][object[]]$Rows)
+
+    $columns = @($Rows[0].PSObject.Properties.Name)
+    $table = [System.Text.StringBuilder]::new()
+    [void]$table.Append('<table><thead><tr>')
+    foreach ($column in $columns) {
+        $header = [System.Net.WebUtility]::HtmlEncode([string]$column)
+        [void]$table.Append("<th scope='col'>$header</th>")
+    }
+    [void]$table.Append('</tr></thead><tbody>')
+    foreach ($row in $Rows) {
+        [void]$table.Append('<tr>')
+        foreach ($column in $columns) {
+            $value = [System.Net.WebUtility]::HtmlEncode([string]$row.$column)
+            [void]$table.Append("<td>$value</td>")
+        }
+        [void]$table.Append('</tr>')
+    }
+    [void]$table.Append('</tbody></table>')
+    return $table.ToString()
+}
+
 function Export-HrrReports {
     param(
         [AllowEmptyCollection()]
@@ -761,17 +799,17 @@ function Export-HrrReports {
             '<a href="#recipient-details">Recipient details</a>'
         ) -join "`n"
         $scenarioCountsHtml = if ($scenarioCounts.Count -gt 0) {
-            $scenarioCounts | ConvertTo-Html -Fragment
+            ConvertTo-HrrCountTable -Rows $scenarioCounts -LabelProperty 'Scenario'
         } else {
             '<div class="alert alert-info">No reconciliation scenarios were reported.</div>'
         }
         $recipientTypeCountsHtml = if ($recipientTypeCounts.Count -gt 0) {
-            $recipientTypeCounts | ConvertTo-Html -Fragment
+            ConvertTo-HrrCountTable -Rows $recipientTypeCounts -LabelProperty 'RecipientType'
         } else {
             '<div class="alert alert-info">No recipient types were discovered.</div>'
         }
         $syncStatusCountsHtml = if ($syncStatusCounts.Count -gt 0) {
-            $syncStatusCounts | ConvertTo-Html -Fragment
+            ConvertTo-HrrCountTable -Rows $syncStatusCounts -LabelProperty 'SynchronizationStatus'
         } else {
             '<div class="alert alert-info">No synchronization states were discovered.</div>'
         }
@@ -783,8 +821,9 @@ function Export-HrrReports {
                 $safeScenario = [System.Net.WebUtility]::HtmlEncode([string]$scenario)
                 $scenarioId = 'scenario-' + ($scenario -replace '[^A-Za-z0-9_-]', '-')
                 $sections.Add("<section class='card scenario' id='$scenarioId'><h3 class='section-title'>$safeScenario <span class='count'>($($scenarioRows.Count))</span></h3>")
-                $sections.Add('<div class="table-wrap">')
-                $sections.Add(($scenarioRows | ConvertTo-Html -Fragment))
+                $sections.Add('<p class="table-hint">Scroll horizontally to view all columns.</p>')
+                $sections.Add("<div class='table-wrap' role='region' aria-label='Recipient details for $safeScenario' tabindex='0'>")
+                $sections.Add((ConvertTo-HrrDetailTable -Rows $scenarioRows))
                 $sections.Add('</div></section>')
             }
         }
@@ -817,10 +856,15 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 'Seg
 .report-grid .card { overflow: hidden; }
 .table-wrap { overflow-x: auto; margin: 0 -2px; }
 table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: auto; font-size: .84rem; }
-th { position: sticky; top: 122px; z-index: 1; background: var(--surface2); color: var(--text); text-align: left; white-space: nowrap; border-bottom: 2px solid var(--border); }
+.report-grid table { min-width: 0; table-layout: fixed; }
+.report-grid th { position: static; white-space: normal; overflow-wrap: anywhere; }
+.report-grid th:last-child, .report-grid td:last-child { width: 4.5rem; text-align: right; }
+th { position: static; background: var(--surface2); color: var(--text); text-align: left; white-space: nowrap; border-bottom: 2px solid var(--border); }
 th, td { padding: 9px 11px; vertical-align: top; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 tr:hover td { background: rgba(59,130,246,.08); }
 .scenario { margin: 18px 0; }
+.scenario .section-title { overflow-wrap: anywhere; }
+.table-hint { margin: 0 0 8px; color: var(--muted); font-size: .82rem; }
 .alert { padding: 14px 16px; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--cyan); border-radius: 6px; }
 footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px solid var(--border); font-size: .82rem; }
 @media (max-width: 680px) { .header { position: static; padding: 16px; } .nav { top: 0; padding: 0 8px; } .container { padding: 16px 10px; } }

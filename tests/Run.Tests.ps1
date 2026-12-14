@@ -275,6 +275,47 @@ function Assert-Equal {
             $html.Contains('id="recipient-details"') -and $html.Contains('Remediation successes')) $true `
             'HTML must use the dashboard, navigation, dark palette, and responsive report structure'
 
+        $countOutput = Join-Path $testOutput 'counts'
+        Export-HrrReports -Records @($record, $record) -Metadata $metadata -OutputPath $countOutput `
+            -Format HTML -IncludeTimestamp:$false | Out-Null
+        $countHtml = Get-Content -LiteralPath (Join-Path $countOutput 'HybridRecipientReconciliation.html') -Raw
+        foreach ($sectionId in @('scenario-counts', 'recipient-types', 'sync-status')) {
+            $sectionMatch = [regex]::Match($countHtml, "(?s)<section class=`"card`" id=`"$sectionId`".*?(<table>.*?</table>)")
+            Assert-Equal $sectionMatch.Success $true "The $sectionId breakdown must contain a table"
+            [xml]$table = $sectionMatch.Groups[1].Value
+            Assert-Equal @($table.SelectNodes('/table/thead/tr/th')).Count 2 `
+                "The $sectionId header must be separate from counted rows"
+            $bodyRows = @($table.SelectNodes('/table/tbody/tr'))
+            Assert-Equal ($bodyRows.Count -gt 0) $true "The $sectionId breakdown must contain data rows"
+            foreach ($bodyRow in $bodyRows) {
+                Assert-Equal $bodyRow.SelectSingleNode('td[2]').InnerText '2' `
+                    "The $sectionId counts must include only the two recipient records"
+            }
+        }
+        $encodedTable = ConvertTo-HrrCountTable -Rows @([pscustomobject]@{ Scenario = 'A & <B>'; Count = 2 }) `
+            -LabelProperty 'Scenario'
+        [xml]$encodedTableXml = $encodedTable
+        Assert-Equal $encodedTableXml.table.tbody.tr.td[0] 'A & <B>' `
+            'Breakdown labels must remain HTML-encoded'
+
+        $detailMatch = [regex]::Match($countHtml, "(?s)<section class='card scenario'.*?(<table>.*?</table>)")
+        Assert-Equal $detailMatch.Success $true 'Recipient details must contain a table'
+        [xml]$detailTable = $detailMatch.Groups[1].Value
+        $detailHeaders = @($detailTable.SelectNodes('/table/thead/tr/th') | ForEach-Object { $_.InnerText })
+        $reportColumns = @((Get-HrrReportRow $record).PSObject.Properties.Name)
+        Assert-Equal ($detailHeaders -join ',') ($reportColumns -join ',') `
+            'Recipient details must retain every report column in order'
+        Assert-Equal @($detailTable.SelectNodes('/table/tbody/tr')).Count 2 `
+            'Recipient detail headers must not appear among recipient rows'
+        Assert-Equal $countHtml.Contains("role='region' aria-label='Recipient details for ") $true `
+            'Recipient detail tables must have a labeled scrollable region'
+        $escapedDetail = ConvertTo-HrrDetailTable -Rows @([pscustomobject]@{ DisplayName = 'A & <B>'; Missing = $null })
+        [xml]$escapedDetailXml = $escapedDetail
+        Assert-Equal $escapedDetailXml.table.tbody.tr.td[0] 'A & <B>' `
+            'Recipient details must HTML-encode values'
+        Assert-Equal ([string]$escapedDetailXml.table.tbody.tr.td[1]) '' `
+            'Recipient details must retain empty cells'
+
         $emptyOutput = Join-Path $testOutput 'empty'
         Export-HrrReports -Records @() -Metadata $metadata -OutputPath $emptyOutput `
             -Format CSV -IncludeTimestamp:$false | Out-Null

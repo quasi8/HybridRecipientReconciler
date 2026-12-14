@@ -33,10 +33,15 @@
     .report-grid .card { overflow: hidden; }
     .table-wrap { overflow-x: auto; margin: 0 -2px; }
     table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: auto; font-size: .84rem; }
-    th { position: sticky; top: 122px; z-index: 1; background: var(--surface2); color: var(--text); text-align: left; white-space: nowrap; border-bottom: 2px solid var(--border); }
+    .report-grid table { min-width: 0; table-layout: fixed; }
+    .report-grid th { position: static; white-space: normal; overflow-wrap: anywhere; }
+    .report-grid th:last-child, .report-grid td:last-child { width: 4.5rem; text-align: right; }
+    th { position: static; background: var(--surface2); color: var(--text); text-align: left; white-space: nowrap; border-bottom: 2px solid var(--border); }
     th, td { padding: 9px 11px; vertical-align: top; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
     tr:hover td { background: rgba(59,130,246,.08); }
     .scenario { margin: 18px 0; }
+    .scenario .section-title { overflow-wrap: anywhere; }
+    .table-hint { margin: 0 0 8px; color: var(--muted); font-size: .82rem; }
     footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px solid var(--border); font-size: .82rem; }
     @media (max-width: 680px) { .header { position: static; padding: 16px; } .nav { top: 0; padding: 0 8px; } .container { padding: 16px 10px; } }
     @media print { body { background: #fff; color: #111; } .header, .nav { position: static; background: #f2f5f9; color: #111; } .nav { display: none; } .card { break-inside: avoid; background: #fff; border-color: #bbb; } .card .label, .card .sub, .count, footer { color: #444; } table { min-width: 0; font-size: 8pt; } th { position: static; background: #e8eef5; color: #111; } th, td { border-color: #bbb; } .scenario { break-inside: avoid; } }
@@ -71,31 +76,33 @@
     </section>
     <div class="report-grid">
       <section class="card" id="scenario-counts"><h2 class="section-title">Counts by scenario</h2><div class="table-wrap">
-        <table><tr><th>Scenario</th><th>Count</th></tr><tr><td>ExistingADAccountEligibleForExchangeRecipientProvisioning</td><td>1</td></tr><tr><td>NoCorrespondingADAccountFound</td><td>1</td></tr></table>
+        <table><thead><tr><th scope="col">Scenario</th><th scope="col">Count</th></tr></thead><tbody><tr><td>ExistingADAccountEligibleForExchangeRecipientProvisioning</td><td>1</td></tr><tr><td>NoCorrespondingADAccountFound</td><td>1</td></tr></tbody></table>
       </div></section>
       <section class="card" id="recipient-types"><h2 class="section-title">Counts by recipient type</h2><div class="table-wrap">
-        <table><tr><th>RecipientType</th><th>Count</th></tr><tr><td>UserMailbox</td><td>43</td></tr></table>
+        <table><thead><tr><th scope="col">RecipientType</th><th scope="col">Count</th></tr></thead><tbody><tr><td>UserMailbox</td><td>43</td></tr></tbody></table>
       </div></section>
       <section class="card" id="sync-status"><h2 class="section-title">Counts by synchronization status</h2><div class="table-wrap">
-        <table><tr><th>SynchronizationStatus</th><th>Count</th></tr><tr><td>Synchronized</td><td>42</td></tr><tr><td>CloudOnly/NotSynchronized</td><td>1</td></tr></table>
+        <table><thead><tr><th scope="col">SynchronizationStatus</th><th scope="col">Count</th></tr></thead><tbody><tr><td>Synchronized</td><td>42</td></tr><tr><td>CloudOnly/NotSynchronized</td><td>1</td></tr></tbody></table>
       </div></section>
     </div>
     <section id="recipient-details">
       <h2 class="section-title">Recipient details</h2>
       <section class="card scenario">
         <h3 class="section-title">ExistingADAccountEligibleForExchangeRecipientProvisioning <span class="count">(1)</span></h3>
-        <div class="table-wrap">
+        <p class="table-hint">Scroll horizontally to view all columns.</p>
+        <div class="table-wrap" role="region" aria-label="Recipient details for ExistingADAccountEligibleForExchangeRecipientProvisioning" tabindex="0">
           <table>
-            <tr><th>DisplayName</th><th>ExternalDirectoryObjectId</th><th>OnPremADExternalDirectoryObjectId</th><th>RecipientType</th><th>MatchMethod</th><th>MatchConfidence</th><th>AdProvisioningStatus</th><th>RemediationStatus</th></tr>
-            <tr><td>Cloud User</td><td>00000000-0000-0000-0000-000000000002</td><td>00000000-0000-0000-0000-000000000002</td><td>UserMailbox</td><td>None</td><td>None</td><td>ExistingADAccountEligibleForExchangeRecipientProvisioning</td><td>WouldRemediate</td></tr>
+            <thead><tr><th scope="col">DisplayName</th><th scope="col">ExternalDirectoryObjectId</th><th scope="col">OnPremADExternalDirectoryObjectId</th><th scope="col">RecipientType</th><th scope="col">MatchMethod</th><th scope="col">MatchConfidence</th><th scope="col">AdProvisioningStatus</th><th scope="col">RemediationStatus</th></tr></thead>
+            <tbody><tr><td>Cloud User</td><td>00000000-0000-0000-0000-000000000002</td><td>00000000-0000-0000-0000-000000000002</td><td>UserMailbox</td><td>None</td><td>None</td><td>ExistingADAccountEligibleForExchangeRecipientProvisioning</td><td>WouldRemediate</td></tr></tbody>
           </table>
         </div>
       </section>
       <section class="card scenario">
         <h3 class="section-title">NoCorrespondingADAccountFound <span class="count">(1)</span></h3>
-        <div class="table-wrap">
-          <table><tr><th>DisplayName</th><th>ExternalDirectoryObjectId</th><th>OnPremADExternalDirectoryObjectId</th><th>AdProvisioningStatus</th></tr>
-            <tr><td>Unmatched User</td><td>00000000-0000-0000-0000-000000000003</td><td></td><td>NoCorrespondingADAccountFound</td></tr>
+        <p class="table-hint">Scroll horizontally to view all columns.</p>
+        <div class="table-wrap" role="region" aria-label="Recipient details for NoCorrespondingADAccountFound" tabindex="0">
+          <table><thead><tr><th scope="col">DisplayName</th><th scope="col">ExternalDirectoryObjectId</th><th scope="col">OnPremADExternalDirectoryObjectId</th><th scope="col">AdProvisioningStatus</th></tr></thead>
+            <tbody><tr><td>Unmatched User</td><td>00000000-0000-0000-0000-000000000003</td><td></td><td>NoCorrespondingADAccountFound</td></tr></tbody>
           </table>
         </div>
       </section>
