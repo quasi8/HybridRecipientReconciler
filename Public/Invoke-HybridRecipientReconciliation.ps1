@@ -223,20 +223,22 @@ function Invoke-HybridRecipientReconciliation {
         $compareOnPrem = @($onPrem | Where-Object { -not (Test-HrrTypeExcluded $_ $ExcludeComparisonType) })
         $compareOnline = @($online | Where-Object { -not (Test-HrrTypeExcluded $_ $ExcludeComparisonType) })
         $directoryInventoryLoadedForCorrelation = $false
+        $directoryAttemptedForCorrelation = $false
         $directoryCommandAvailable = [bool](Get-Command Get-ADObject -ErrorAction SilentlyContinue)
-        if ($directoryCommandAvailable -and $compareOnline.Count -gt 0) {
+        if ($compareOnline.Count -gt 0) {
+            $directoryAttemptedForCorrelation = $true
             Write-Progress -Id $progressId -Activity $progressActivity `
                 -Status 'Looking up optional Active Directory identifiers...' -PercentComplete 60
             try {
-                $directory = Get-HrrDirectoryInventory -Online $compareOnline `
-                    -DomainController $DomainController -SearchBase $SearchBase
+                $directory = Get-HrrDirectoryInventory -Online $compareOnline -OnPrem $compareOnPrem `
+                    -DomainController $DomainController -SearchBase $SearchBase -AdOnly
             } catch {
                 $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ActiveDirectory'; Error = $_.Exception.Message }
             }
             if (-not $directory.Available) {
                 Write-Warning "Optional Active Directory identifier lookup failed: $($directory.Error). On-premises AD external IDs may be unavailable."
             }
-            $directoryInventoryLoadedForCorrelation = $true
+            $directoryInventoryLoadedForCorrelation = $directory.Available -or $directoryCommandAvailable
         }
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status 'Preparing recipient correlation...' -PercentComplete 68
@@ -302,7 +304,7 @@ function Invoke-HybridRecipientReconciliation {
             } catch {
                 $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ActiveDirectory'; Error = $_.Exception.Message }
             }
-        } elseif ($onlineOnly.Count -eq 0 -and -not $directoryInventoryLoadedForCorrelation) {
+        } elseif ($onlineOnly.Count -eq 0 -and -not $directoryAttemptedForCorrelation) {
             $directory = [pscustomobject]@{ Available = $true; Objects = @(); Source = 'NotRequired'; Error = $null }
         }
 

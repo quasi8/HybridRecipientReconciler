@@ -192,11 +192,13 @@ function Assert-Equal {
         'AD inventory must request msDS-ExternalDirectoryObjectId when the optional AD cmdlet exists'
     Assert-Equal ($script:HrrObservedAdFilter.Contains('msDS-ExternalDirectoryObjectId=cloud-ad-id')) $true `
         'AD inventory must be able to find a directory object by its external directory ID'
-    $null = Get-HrrDirectoryInventory -Online @($prefixedOnline, $groupOnline)
+    $null = Get-HrrDirectoryInventory -Online @($prefixedOnline, $groupOnline) -OnPrem @($adIdLocal)
     Assert-Equal ($script:HrrObservedAdFilter.Contains("msDS-ExternalDirectoryObjectId=user_$cloudObjectId")) $true `
         'AD lookup must include the User-prefixed GUID'
     Assert-Equal ($script:HrrObservedAdFilter.Contains("msDS-ExternalDirectoryObjectId=group_$cloudObjectId")) $true `
         'AD lookup must include the Group-prefixed GUID'
+    Assert-Equal ($script:HrrObservedAdFilter.Contains("(distinguishedName=$($adIdLocal.DistinguishedName))")) $true `
+        'AD lookup must include the on-premises distinguished name'
     Remove-Item Function:\Get-ADObject -ErrorAction Stop
 
     $duplicate = New-TestRecipient OnPremises 'same-id' 'alex@example.com' 'alex' '11111111-1111-1111-1111-111111111111' 'RemoteUserMailbox'
@@ -380,6 +382,8 @@ function Assert-Equal {
             -Format Both -SeparateScenarioCsv -IncludeTimestamp:$false
         Assert-Equal (@($reportFiles | Where-Object { $_ -like '*.csv' }).Count -gt 1) $true `
             'CSV export must include a consolidated file and scenario CSV'
+        Assert-Equal @($reportFiles | Where-Object { $_ -like '*.html' }).Count 2 `
+            'HTML export must return the dashboard and recipient detail pages'
         $csv = Import-Csv -LiteralPath (Join-Path $testOutput 'HybridRecipientReconciliation.csv')
         Assert-Equal $csv[0].ExecutionId 'offline-test' 'CSV must contain execution metadata'
         Assert-Equal ([bool]$csv[0].PSObject.Properties['ProposedChanges']) $true `
@@ -391,10 +395,16 @@ function Assert-Equal {
             $html.Contains('--bg: #0f172a') -and $html.Contains('class="header"') -and
             $html.Contains('id="recipient-details"') -and $html.Contains('Remediation successes')) $true `
             'HTML must use the dashboard, navigation, dark palette, and responsive report structure'
-        Assert-Equal ($html.Contains('id="all-recipient-table"') -and $html.Contains('id="detail-search"') -and
-            $html.Contains('id="detail-column"') -and $html.Contains('id="detail-scenario"') -and
-            $html.Contains('class=''sort-button''')) $true `
-            'The all-recipient table must provide filtering and sortable column controls'
+        $detailHtml = Get-Content -LiteralPath (Join-Path $testOutput 'HybridRecipientReconciliation_Recipients.html') -Raw
+        Assert-Equal ($html.Contains('HybridRecipientReconciliation_Recipients.html') -and
+            -not $html.Contains('id="all-recipient-table"') -and
+            $detailHtml.Contains('HybridRecipientReconciliation.html')) $true `
+            'Dashboard and details pages must link to each other without duplicating the table'
+        Assert-Equal ($detailHtml.Contains('id="all-recipient-table"') -and $detailHtml.Contains('id="detail-search"') -and
+            $detailHtml.Contains('id="detail-scenario"') -and $detailHtml.Contains('id="detail-type"') -and
+            $detailHtml.Contains('id="detail-status"') -and $detailHtml.Contains('id="detail-sync"') -and
+            $detailHtml.Contains('id="detail-eligible"') -and $detailHtml.Contains('id="detail-page-size"')) $true `
+            'The details page must expose recipient filters and pagination'
 
         $countOutput = Join-Path $testOutput 'counts'
         Export-HrrReports -Records @($record, $record) -Metadata $metadata -OutputPath $countOutput `
@@ -419,8 +429,9 @@ function Assert-Equal {
         Assert-Equal $encodedTableXml.table.tbody.tr.td[0] 'A & <B>' `
             'Breakdown labels must remain HTML-encoded'
 
-        $detailMatch = [regex]::Match($countHtml, "(?s)<section class='card scenario'.*?(<table>.*?</table>)")
-        Assert-Equal $detailMatch.Success $true 'Recipient details must contain a table'
+        $countDetailHtml = Get-Content -LiteralPath (Join-Path $countOutput 'HybridRecipientReconciliation_Recipients.html') -Raw
+        $detailMatch = [regex]::Match($countDetailHtml, '(?s)<noscript>.*?(<table>.*?</table>)')
+        Assert-Equal $detailMatch.Success $true 'Recipient details must include a no-JavaScript table'
         [xml]$detailTable = $detailMatch.Groups[1].Value
         $detailHeaders = @($detailTable.SelectNodes('/table/thead/tr/th') | ForEach-Object { $_.InnerText })
         $reportColumns = @((Get-HrrReportRow $record).PSObject.Properties.Name)
@@ -428,8 +439,15 @@ function Assert-Equal {
             'Recipient details must retain every report column in order'
         Assert-Equal @($detailTable.SelectNodes('/table/tbody/tr')).Count 2 `
             'Recipient detail headers must not appear among recipient rows'
-        Assert-Equal $countHtml.Contains("role='region' aria-label='Recipient details for ") $true `
-            'Recipient detail tables must have a labeled scrollable region'
+        Assert-Equal $countDetailHtml.Contains('role="region" aria-label="All recipient details"') $true `
+            'Recipient details must have a labeled scrollable region'
+        Assert-Equal $countHtml.Contains('HybridRecipientReconciliation_Recipients.html#scenario=') $true `
+            'Scenario links must open the details page with the scenario selected'
+        $jsonMatch = [regex]::Match($countDetailHtml, '(?s)<script type="application/json" id="recipient-data">(.*?)</script>')
+        Assert-Equal $jsonMatch.Success $true 'Recipient details must include the complete paginated dataset'
+        $jsonRows = (ConvertFrom-Json -InputObject ('{"rows":' + $jsonMatch.Groups[1].Value + '}')).rows
+        Assert-Equal $jsonRows.Count 2 'Paginated data must retain all recipients'
+        Assert-Equal $jsonRows[0][0] $record.DisplayName 'Paginated data must retain recipient values'
         $escapedDetail = ConvertTo-HrrDetailTable -Rows @([pscustomobject]@{ DisplayName = 'A & <B>'; Missing = $null })
         [xml]$escapedDetailXml = $escapedDetail
         Assert-Equal $escapedDetailXml.table.tbody.tr.td[0] 'A & <B>' `
@@ -457,13 +475,39 @@ function Assert-Equal {
             Assert-Equal ([regex]::Matches($scenarioHtml, [regex]::Escape($countPattern)).Count) 1 `
                 "Scenario counts must include each associated recipient once"
         }
+        $unsafeRecord = $record | Select-Object *
+        $unsafeRecord.DisplayName = '</script><img src=x>'
+        $unsafeOutput = Join-Path $testOutput 'escaped-json'
+        Export-HrrReports -Records @($unsafeRecord) -Metadata $metadata -OutputPath $unsafeOutput `
+            -Format HTML -IncludeTimestamp:$false | Out-Null
+        $unsafeHtml = Get-Content -LiteralPath (Join-Path $unsafeOutput 'HybridRecipientReconciliation_Recipients.html') -Raw
+        $unsafeJson = [regex]::Match($unsafeHtml, '(?s)<script type="application/json" id="recipient-data">(.*?)</script>')
+        Assert-Equal $unsafeJson.Success $true 'Recipient data must not terminate the JSON script element'
+        Assert-Equal $unsafeJson.Groups[1].Value.Contains('\u003c/script\u003e') $true `
+            'Recipient data must escape markup in embedded JSON'
+        $parsedUnsafeRows = (ConvertFrom-Json -InputObject ('{"rows":' + $unsafeJson.Groups[1].Value + '}')).rows
+        Assert-Equal $parsedUnsafeRows[0][0] '</script><img src=x>' `
+            'Escaped recipient data must round-trip without changing its value'
 
         $emptyOutput = Join-Path $testOutput 'empty'
         Export-HrrReports -Records @() -Metadata $metadata -OutputPath $emptyOutput `
-            -Format CSV -IncludeTimestamp:$false | Out-Null
+            -Format Both -IncludeTimestamp:$false | Out-Null
         $emptyHeader = Get-Content -LiteralPath (Join-Path $emptyOutput 'HybridRecipientReconciliation.csv') -Raw
         Assert-Equal ($emptyHeader.Contains('"ProposedChanges"')) $true `
             'Empty CSV reports must retain the complete report schema'
+        $emptyDetails = Get-Content -LiteralPath (Join-Path $emptyOutput 'HybridRecipientReconciliation_Recipients.html') -Raw
+        Assert-Equal $emptyDetails.Contains('No recipients to display.') $true `
+            'An empty report must still provide a usable details page'
+        $timestampOutput = Join-Path $testOutput 'timestamped'
+        $timestampFiles = Export-HrrReports -Records @($record) -Metadata $metadata -OutputPath $timestampOutput `
+            -Format HTML -IncludeTimestamp | ForEach-Object { Split-Path -Leaf $_ }
+        $timestampBase = 'HybridRecipientReconciliation_' + $metadata.StartedAt.ToString('yyyyMMdd_HHmmss')
+        Assert-Equal ($timestampFiles -contains "$timestampBase.html" -and
+            $timestampFiles -contains "${timestampBase}_Recipients.html") $true `
+            'Timestamped dashboard and details filenames must share the same execution suffix'
+        $timestampHtml = Get-Content -LiteralPath (Join-Path $timestampOutput "$timestampBase.html") -Raw
+        Assert-Equal $timestampHtml.Contains("${timestampBase}_Recipients.html#scenario=") $true `
+            'Timestamped scenario links must target the matching details page'
     } finally {
         if (Test-Path -LiteralPath $testOutput) {
             Remove-Item -LiteralPath $testOutput -Recurse -Force
@@ -581,6 +625,76 @@ function Assert-Equal {
     }
     $integrationOutput = Join-Path ([IO.Path]::GetTempPath()) ('HybridRecipientReconciler_Integration_' + [guid]::NewGuid().ToString('N'))
     try {
+        function Get-Command {
+            [CmdletBinding()]
+            param([string]$Name)
+            if ($Name -eq 'Get-ADObject') { return }
+            Microsoft.PowerShell.Core\Get-Command -Name $Name -ErrorAction $ErrorActionPreference
+        }
+        function Get-HrrLdapDirectoryObjects {
+            param([string]$Filter,[string[]]$Properties,[string]$DomainController,[string]$SearchBase)
+            $script:HrrTestLdapCalls++
+            if ($script:HrrTestLdapFailAfterFirst -and $script:HrrTestLdapCalls -gt 1) {
+                throw 'Mock LDAP failure after the first page of searches.'
+            }
+            $script:HrrTestLdapFilter = $Filter
+            $script:HrrTestLdapServer = $DomainController
+            $script:HrrTestLdapBase = $SearchBase
+            [pscustomobject]@{
+                DistinguishedName = 'CN=Matched,OU=Users,DC=example,DC=com'
+                ObjectClass = @('top', 'person', 'user')
+                'msDS-ExternalDirectoryObjectId' = $script:HrrTestLdapId
+            }
+        }
+        $script:HrrTestLdapCalls = 0
+        $script:HrrTestLdapFailAfterFirst = $false
+        $script:HrrTestLdapId = "User_$cloudObjectId"
+        $localWithDn = $matchedOnPrem | Select-Object *
+        $localWithDn.ExternalDirectoryObjectId = $cloudObjectId
+        $localWithDn | Add-Member -NotePropertyName DistinguishedName `
+            -NotePropertyValue 'CN=Matched,OU=Users,DC=example,DC=com'
+        $onlineWithId = $matchedOnline | Select-Object *
+        $onlineWithId.ExternalDirectoryObjectId = $cloudObjectId
+        $script:HrrMockOnPrem = @($localWithDn)
+        $script:HrrMockOnline = @($onlineWithId)
+        try {
+            $ldapReport = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+                -DomainController 'dc.example.com' -SearchBase 'OU=Users,DC=example,DC=com' `
+                -ReportFormat Both -OutputPath (Join-Path $integrationOutput 'ldap') -IncludeTimestamp:$false -LogPath ''
+            Assert-Equal $ldapReport.DirectoryLookupSource 'ActiveDirectoryLdap' `
+                'Correlation must use LDAP when the AD module is unavailable'
+            Assert-Equal $ldapReport.Records[0].OnPremADExternalDirectoryObjectId "user_$cloudObjectId" `
+                'LDAP must populate the on-premises AD external ID on a correlated recipient'
+            Assert-Equal $ldapReport.Records[0].MatchMethod 'ExternalDirectoryObjectId' `
+                'The AD attribute must be populated even when Exchange IDs establish the correlation'
+            Assert-Equal $script:HrrTestLdapServer 'dc.example.com' 'LDAP must honor the selected domain controller'
+            Assert-Equal $script:HrrTestLdapBase 'OU=Users,DC=example,DC=com' 'LDAP must honor the selected search base'
+            Assert-Equal ($script:HrrTestLdapFilter.Contains('(distinguishedName=CN=Matched,OU=Users,DC=example,DC=com)')) $true `
+                'LDAP must search for the on-premises recipient by DN'
+            $ldapCsv = Import-Csv -LiteralPath (Join-Path $integrationOutput 'ldap/HybridRecipientReconciliation.csv')
+            Assert-Equal $ldapCsv[0].OnPremADExternalDirectoryObjectId "user_$cloudObjectId" `
+                'CSV must contain the retrieved AD external ID'
+            $ldapHtml = Get-Content -LiteralPath (Join-Path $integrationOutput 'ldap/HybridRecipientReconciliation_Recipients.html') -Raw
+            Assert-Equal $ldapHtml.Contains("user_$cloudObjectId") $true `
+                'HTML must contain the retrieved AD external ID'
+            $script:HrrTestLdapId = 'User_ffffffff-ffff-ffff-ffff-ffffffffffff'
+            $conflictReport = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+                -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'ldap-conflict') -LogPath ''
+            Assert-Equal $conflictReport.Records[0].IdentityConflict 'ADExternalDirectoryObjectId' `
+                'An AD ID conflict must block a direct Exchange ID correlation'
+            $script:HrrTestLdapCalls = 0
+            $script:HrrTestLdapFailAfterFirst = $true
+            $partialInventory = Get-HrrDirectoryInventory -Online @((1..41) | ForEach-Object { $prefixedOnline }) -AdOnly
+            Assert-Equal $partialInventory.Available $false 'A failed LDAP batch must not report a complete inventory'
+            Assert-Equal @($partialInventory.Objects).Count 0 'A failed LDAP batch must not return partial results'
+            Assert-Equal ($partialInventory.Error -like '*Mock LDAP failure*') $true `
+                'A failed LDAP batch must retain its error'
+        } finally {
+            Remove-Item Function:\Get-HrrLdapDirectoryObjects -ErrorAction Stop
+            Remove-Item Function:\Get-Command -ErrorAction Stop
+            $script:HrrMockOnPrem = @($matchedOnPrem)
+            $script:HrrMockOnline = @($matchedOnline)
+        }
         $integrationResult = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
             -ReportFormat Both -OutputPath $integrationOutput -IncludeTimestamp:$false `
             -LogPath (Join-Path $integrationOutput 'audit.jsonl')

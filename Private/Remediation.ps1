@@ -102,7 +102,7 @@ function Get-HrrProvisioningAssessment {
 
     $match = Get-HrrAdObjectMatch -Recipient $Record.Online -DirectoryObjects $DirectoryInventory.Objects
     if ($match.Objects.Count -eq 0) {
-        if ($DirectoryInventory.Source -ne 'ActiveDirectoryModule') {
+        if ($DirectoryInventory.Source -notin @('ActiveDirectoryModule', 'ActiveDirectoryLdap')) {
             $handler = Get-HrrProvisioningHandler $Record.Online
             $record.AdProvisioningStatus = 'ManualADProvisioningRequired'
             $record.AdRequiredObjectType = if ($handler) { $handler.AdKind } else { 'Depends on Exchange recipient type' }
@@ -673,7 +673,8 @@ function ConvertTo-HrrCountTable {
 function ConvertTo-HrrDetailTable {
     param(
         [Parameter(Mandatory)][object[]]$Rows,
-        [switch]$Interactive
+        [switch]$Interactive,
+        [switch]$HeadersOnly
     )
 
     $columns = @($Rows[0].PSObject.Properties.Name)
@@ -688,13 +689,15 @@ function ConvertTo-HrrDetailTable {
         }
     }
     [void]$table.Append('</tr></thead><tbody>')
-    foreach ($row in $Rows) {
-        [void]$table.Append('<tr>')
-        foreach ($column in $columns) {
-            $value = [System.Net.WebUtility]::HtmlEncode([string]$row.$column)
-            [void]$table.Append("<td>$value</td>")
+    if (-not $HeadersOnly) {
+        foreach ($row in $Rows) {
+            [void]$table.Append('<tr>')
+            foreach ($column in $columns) {
+                $value = [System.Net.WebUtility]::HtmlEncode([string]$row.$column)
+                [void]$table.Append("<td>$value</td>")
+            }
+            [void]$table.Append('</tr>')
         }
-        [void]$table.Append('</tr>')
     }
     [void]$table.Append('</tbody></table>')
     return $table.ToString()
@@ -716,15 +719,15 @@ function Export-HrrReports {
     }
     $suffix = if ($IncludeTimestamp) { "_$($Metadata.StartedAt.ToString('yyyyMMdd_HHmmss'))" } else { '' }
     $base = "HybridRecipientReconciliation$suffix"
-    $rows = @($Records | ForEach-Object {
-        $row = Get-HrrReportRow $_
-        $row | Add-Member -NotePropertyName ExecutionId -NotePropertyValue $Metadata.ExecutionId -PassThru |
-            Add-Member -NotePropertyName ExecutionTimestampUtc -NotePropertyValue $Metadata.StartedAt.ToUniversalTime().ToString('o') -PassThru |
-            Add-Member -NotePropertyName ExecutionMode -NotePropertyValue $Metadata.Mode -PassThru
-    })
     $files = [System.Collections.Generic.List[string]]::new()
 
     if ($Format -in @('CSV', 'Both')) {
+        $rows = @($Records | ForEach-Object {
+            $row = Get-HrrReportRow $_
+            $row | Add-Member -NotePropertyName ExecutionId -NotePropertyValue $Metadata.ExecutionId -PassThru |
+                Add-Member -NotePropertyName ExecutionTimestampUtc -NotePropertyValue $Metadata.StartedAt.ToUniversalTime().ToString('o') -PassThru |
+                Add-Member -NotePropertyName ExecutionMode -NotePropertyValue $Metadata.Mode -PassThru
+        })
         $csvPath = Join-Path $OutputPath "$base.csv"
         $columns = @(
             'DisplayName', 'Alias', 'PrimarySmtpAddress', 'UserPrincipalName', 'RecipientType',
@@ -758,6 +761,8 @@ function Export-HrrReports {
     }
 
     if ($Format -in @('HTML', 'Both')) {
+        $detailFileName = "${base}_Recipients.html"
+        $detailLink = [System.Net.WebUtility]::HtmlEncode($detailFileName)
         $summary = [pscustomobject]@{
             ExecutionId = $Metadata.ExecutionId
             StartedAtUtc = $Metadata.StartedAt.ToUniversalTime().ToString('o')
@@ -808,7 +813,7 @@ function Export-HrrReports {
             '<a href="#scenario-counts">Scenarios</a>'
             '<a href="#recipient-types">Recipient types</a>'
             '<a href="#sync-status">Synchronization</a>'
-            '<a href="#recipient-details">Recipient details</a>'
+            "<a href='$detailLink'>All recipients</a>"
         ) -join "`n"
         $scenarioCountsHtml = if ($scenarioCounts.Count -gt 0) {
             ConvertTo-HrrCountTable -Rows $scenarioCounts -LabelProperty 'Scenario'
@@ -826,22 +831,26 @@ function Export-HrrReports {
             '<div class="alert alert-info">No synchronization states were discovered.</div>'
         }
         $sections = [System.Collections.Generic.List[string]]::new()
-        foreach ($scenario in @($Records.DiscrepancyType | ForEach-Object { $_ } | Sort-Object -Unique)) {
-            $scenarioRows = @($Records | Where-Object { $_.DiscrepancyType -contains $scenario } |
-                ForEach-Object { Get-HrrReportRow $_ })
-            if ($scenarioRows.Count -gt 0) {
-                $safeScenario = [System.Net.WebUtility]::HtmlEncode([string]$scenario)
-                $scenarioId = 'scenario-' + ($scenario -replace '[^A-Za-z0-9_-]', '-')
-                $sections.Add("<section class='card scenario' id='$scenarioId'><h3 class='section-title'>$safeScenario <span class='count'>($($scenarioRows.Count))</span></h3>")
-                $sections.Add('<p class="table-hint">Scroll horizontally to view all columns.</p>')
-                $sections.Add("<div class='table-wrap' role='region' aria-label='Recipient details for $safeScenario' tabindex='0'>")
-                $sections.Add((ConvertTo-HrrDetailTable -Rows $scenarioRows))
-                $sections.Add('</div></section>')
-            }
+        foreach ($scenarioCount in $scenarioCounts) {
+            $scenario = [string]$scenarioCount.Scenario
+            $safeScenario = [System.Net.WebUtility]::HtmlEncode($scenario)
+            $scenarioId = 'scenario-' + ($scenario -replace '[^A-Za-z0-9_-]', '-')
+            $sections.Add("<section class='card scenario' id='$scenarioId'><h3 class='section-title'>$safeScenario <span class='count'>($($scenarioCount.Count))</span></h3>")
+            $scenarioFragment = [uri]::EscapeDataString($scenario)
+            $sections.Add("<a href='$detailLink#scenario=$scenarioFragment'>View recipients for $safeScenario</a></section>")
         }
         $allDetailsHtml = if ($Records.Count -gt 0) {
             $detailRows = @($Records | ForEach-Object { Get-HrrReportRow $_ })
-            $detailTable = ConvertTo-HrrDetailTable -Rows $detailRows -Interactive
+            $detailTable = ConvertTo-HrrDetailTable -Rows $detailRows -Interactive -HeadersOnly
+            $fallbackTable = ConvertTo-HrrDetailTable -Rows $detailRows
+            $detailColumns = @($detailRows[0].PSObject.Properties.Name)
+            $dataRows = [System.Collections.Generic.List[object]]::new()
+            foreach ($detailRow in $detailRows) {
+                $values = @($detailColumns | ForEach-Object { [string]$detailRow.$_ })
+                $dataRows.Add($values)
+            }
+            $json = ConvertTo-Json -InputObject $dataRows.ToArray() -Depth 4 -Compress
+            $json = $json.Replace('<', '\u003c').Replace('>', '\u003e').Replace('&', '\u0026')
             @"
 <div id="detail-controls" class="detail-controls" hidden>
 <label for="detail-search">Filter recipients</label>
@@ -850,10 +859,26 @@ function Export-HrrReports {
 <select id="detail-column"><option value="">All columns</option></select>
 <label for="detail-scenario">Scenario</label>
 <select id="detail-scenario"><option value="">All scenarios</option></select>
+<label for="detail-type">Recipient type</label>
+<select id="detail-type"><option value="">All recipient types</option></select>
+<label for="detail-status">Reconciliation status</label>
+<select id="detail-status"><option value="">All statuses</option></select>
+<label for="detail-sync">Synchronization</label>
+<select id="detail-sync"><option value="">All synchronization states</option></select>
+<label for="detail-eligible">Remediation eligible</label>
+<select id="detail-eligible"><option value="">All eligibility states</option></select>
+<label for="detail-page-size">Rows per page</label>
+<select id="detail-page-size"><option>50</option><option selected>100</option><option>250</option><option>500</option></select>
+<button id="detail-clear" type="button">Clear filters</button>
 <span id="detail-count" role="status" aria-live="polite"></span>
 </div>
-<p class="table-hint">Scroll horizontally to view all columns. Select a column heading to sort.</p>
-<div class="table-wrap" role="region" aria-label="All recipient details" tabindex="0">$detailTable</div>
+<p class="table-hint">Scroll within the table to keep column headings visible. Select a heading to sort.</p>
+<div id="detail-table-wrap" class="table-wrap detail-table-wrap" role="region" aria-label="All recipient details" tabindex="0" hidden>$detailTable</div>
+<div id="detail-pagination" class="detail-controls" hidden>
+<button id="detail-prev" type="button">Previous</button><span id="detail-page"></span><button id="detail-next" type="button">Next</button>
+</div>
+<noscript><p class="table-hint">Enable JavaScript for filters, sorting, and pagination. All rows are shown below.</p><div class="table-wrap detail-table-wrap" role="region" aria-label="All recipient details" tabindex="0">$fallbackTable</div></noscript>
+<script type="application/json" id="recipient-data">$json</script>
 "@
         } else {
             '<div class="alert alert-info">No recipients to display.</div>'
@@ -867,33 +892,68 @@ function Export-HrrReports {
   var column = document.getElementById('detail-column');
   var scenario = document.getElementById('detail-scenario');
   var count = document.getElementById('detail-count');
+  var pageSize = document.getElementById('detail-page-size');
+  var previous = document.getElementById('detail-prev');
+  var next = document.getElementById('detail-next');
+  var pageLabel = document.getElementById('detail-page');
   var headers = Array.prototype.slice.call(table.tHead.rows[0].cells);
-  var scenarioColumn = headers.findIndex(function (header) { return header.querySelector('span').textContent.trim() === 'DiscrepancyType'; });
+  var columns = headers.map(function (header) { return header.querySelector('span').textContent.trim(); });
+  var scenarioColumn = columns.indexOf('DiscrepancyType');
   var body = table.tBodies[0];
-  var rows = Array.prototype.map.call(body.rows, function (row, index) {
-    var values = Array.prototype.map.call(row.cells, function (cell) { return cell.textContent.trim(); });
-    return { element: row, values: values, searchValues: values.map(function (value) { return value.toLowerCase(); }), index: index };
+  var rows = JSON.parse(document.getElementById('recipient-data').textContent).map(function (values, index) {
+    return { values: values, searchValues: values.map(function (value) { return value.toLowerCase(); }), index: index };
   });
   var collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
   var sortedColumn = -1;
   var direction = 1;
   var timer;
+  var page = 0;
+  var filtered = rows;
+  var filters = [
+    { element: document.getElementById('detail-type'), column: columns.indexOf('RecipientType') },
+    { element: document.getElementById('detail-status'), column: columns.indexOf('ReconciliationStatus') },
+    { element: document.getElementById('detail-sync'), column: columns.indexOf('IsDirSynced') },
+    { element: document.getElementById('detail-eligible'), column: columns.indexOf('RemediationEligible') }
+  ];
+  function renderPage() {
+    var size = Number(pageSize.value);
+    var pages = Math.max(1, Math.ceil(filtered.length / size));
+    page = Math.min(page, pages - 1);
+    var start = page * size;
+    var fragment = document.createDocumentFragment();
+    filtered.slice(start, start + size).forEach(function (row) {
+      var tr = document.createElement('tr');
+      row.values.forEach(function (value) {
+        var cell = document.createElement('td');
+        cell.textContent = value;
+        tr.appendChild(cell);
+      });
+      fragment.appendChild(tr);
+    });
+    while (body.firstChild) body.removeChild(body.firstChild);
+    body.appendChild(fragment);
+    var first = filtered.length ? start + 1 : 0;
+    var last = Math.min(start + size, filtered.length);
+    count.textContent = 'Showing ' + first + '-' + last + ' of ' + filtered.length + ' matching recipients (' + rows.length + ' total)';
+    pageLabel.textContent = 'Page ' + (page + 1) + ' of ' + pages;
+    previous.disabled = page === 0;
+    next.disabled = page >= pages - 1;
+  }
   function filterRows() {
     var query = search.value.trim().toLowerCase();
     var selected = column.value;
-    var visible = 0;
-    rows.forEach(function (row) {
+    filtered = rows.filter(function (row) {
       var matchesText = !query || (selected === '' ? row.searchValues.some(function (value) {
         return value.indexOf(query) !== -1;
       }) : row.searchValues[Number(selected)].indexOf(query) !== -1);
-      var matchesScenario = !scenario.value || row.values[scenarioColumn].split(';').some(function (value) {
+      return matchesText && (!scenario.value || row.values[scenarioColumn].split(';').some(function (value) {
         return value.trim() === scenario.value;
+      })) && filters.every(function (filter) {
+        return !filter.element.value || row.values[filter.column] === filter.element.value.slice(2);
       });
-      var matches = matchesText && matchesScenario;
-      row.element.hidden = !matches;
-      if (matches) visible++;
     });
-    count.textContent = 'Showing ' + visible + ' of ' + rows.length + ' recipients';
+    page = 0;
+    renderPage();
   }
   if (scenarioColumn >= 0) {
     var scenarios = Object.create(null);
@@ -910,6 +970,17 @@ function Export-HrrReports {
       scenario.appendChild(option);
     });
   }
+  filters.forEach(function (filter) {
+    var values = Object.create(null);
+    rows.forEach(function (row) { values[row.values[filter.column]] = true; });
+    Object.keys(values).sort(collator.compare).forEach(function (value) {
+      var option = document.createElement('option');
+      option.value = 'v:' + value;
+      option.textContent = value || 'Unknown / blank';
+      filter.element.appendChild(option);
+    });
+    filter.element.addEventListener('change', filterRows);
+  });
   headers.forEach(function (header, index) {
     var label = header.querySelector('span');
     var button = header.querySelector('button');
@@ -927,9 +998,7 @@ function Export-HrrReports {
         if (!left || !right) return left ? -1 : right ? 1 : a.index - b.index;
         return direction * collator.compare(left, right) || a.index - b.index;
       });
-      var fragment = document.createDocumentFragment();
-      rows.forEach(function (row) { fragment.appendChild(row.element); });
-      body.appendChild(fragment);
+      filterRows();
     });
     label.hidden = true;
     button.hidden = false;
@@ -940,7 +1009,23 @@ function Export-HrrReports {
   });
   column.addEventListener('change', filterRows);
   scenario.addEventListener('change', filterRows);
+  pageSize.addEventListener('change', function () { page = 0; renderPage(); });
+  previous.addEventListener('click', function () { page--; renderPage(); });
+  next.addEventListener('click', function () { page++; renderPage(); });
+  document.getElementById('detail-clear').addEventListener('click', function () {
+    search.value = '';
+    column.value = '';
+    scenario.value = '';
+    filters.forEach(function (filter) { filter.element.value = ''; });
+    filterRows();
+  });
+  var scenarioFromLink = new URLSearchParams(location.hash.slice(1)).get('scenario');
+  if (scenarioFromLink && Array.prototype.some.call(scenario.options, function (option) { return option.value === scenarioFromLink; })) {
+    scenario.value = scenarioFromLink;
+  }
   controls.hidden = false;
+  document.getElementById('detail-table-wrap').hidden = false;
+  document.getElementById('detail-pagination').hidden = false;
   filterRows();
 }());
 '@
@@ -952,6 +1037,7 @@ function Export-HrrReports {
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 'Segoe UI', system-ui, sans-serif; }
+a { color: #93c5fd; }
 .header { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 28px; background: linear-gradient(135deg,#1e3a5f 0%,#0f172a 100%); border-bottom: 1px solid var(--border); }
 .header h1 { margin: 0; font-size: 1.4rem; font-weight: 650; }
 .header h1 span { color: var(--cyan); }
@@ -972,6 +1058,8 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 'Seg
 .report-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,420px),1fr)); gap: 16px; margin-bottom: 24px; }
 .report-grid .card { overflow: hidden; }
 .table-wrap { overflow-x: auto; margin: 0 -2px; }
+.detail-table-wrap { max-height: 65vh; overflow: auto; }
+.detail-table-wrap th { position: sticky; top: 0; z-index: 1; }
 table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: auto; font-size: .84rem; }
 .report-grid table { min-width: 0; table-layout: fixed; }
 .report-grid th { position: static; white-space: normal; overflow-wrap: anywhere; }
@@ -983,7 +1071,8 @@ tr:hover td { background: rgba(59,130,246,.08); }
 .scenario .section-title { overflow-wrap: anywhere; }
 .table-hint { margin: 0 0 8px; color: var(--muted); font-size: .82rem; }
 .detail-controls:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
-.detail-controls input, .detail-controls select { max-width: 100%; padding: 6px; color: var(--text); background: var(--surface2); border: 1px solid var(--border); border-radius: 4px; }
+.detail-controls input, .detail-controls select, .detail-controls button { max-width: 100%; padding: 6px; color: var(--text); background: var(--surface2); border: 1px solid var(--border); border-radius: 4px; }
+.detail-controls button:disabled { opacity: .5; }
 .sort-button { padding: 0; color: inherit; background: none; border: 0; font: inherit; font-weight: 600; cursor: pointer; }
 .sort-button:not([hidden]) { display: inline; }
 th[aria-sort="ascending"] .sort-button::after { content: ' \2191'; }
@@ -996,6 +1085,7 @@ footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px
         $executionIdHtml = [System.Net.WebUtility]::HtmlEncode([string]$Metadata.ExecutionId)
         $modeHtml = [System.Net.WebUtility]::HtmlEncode([string]$Metadata.Mode)
         $startedAtHtml = [System.Net.WebUtility]::HtmlEncode([string]$summary.StartedAtUtc)
+        $dashboardLink = [System.Net.WebUtility]::HtmlEncode("$base.html")
         $html = @"
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1012,11 +1102,23 @@ footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px
 <section class="card" id="sync-status"><h2 class="section-title">Counts by synchronization status</h2><div class="table-wrap">$syncStatusCountsHtml</div></section>
 </div>
 <section id="recipient-details"><h2 class="section-title">Recipient details</h2>
-<section class="card scenario" id="all-recipient-details"><h3 class="section-title">All recipient details</h3>
-$allDetailsHtml
-</section>
+<p><a href="$detailLink">Open all recipient details</a></p>
 <h3 class="section-title">Details by scenario</h3>
 $($sections -join "`n")
+</section>
+<footer>Execution $executionIdHtml &middot; Started $startedAtHtml &middot; $modeHtml</footer>
+</main></body></html>
+"@
+        $detailHtml = @"
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>All recipient details - Hybrid Recipient Reconciliation</title><style>$style</style></head>
+<body>
+<header class="header"><h1>All recipient details</h1><div class="meta">Generated $startedAtHtml &middot; Mode $modeHtml</div></header>
+<nav class="nav"><a href="$dashboardLink">Dashboard</a></nav>
+<main class="container">
+<section class="card"><h2 class="section-title">All recipient details</h2>
+$allDetailsHtml
 </section>
 <footer>Execution $executionIdHtml &middot; Started $startedAtHtml &middot; $modeHtml</footer>
 </main><script>$script</script></body></html>
@@ -1024,6 +1126,9 @@ $($sections -join "`n")
         $htmlPath = Join-Path $OutputPath "$base.html"
         Set-Content -LiteralPath $htmlPath -Value $html -Encoding UTF8 -ErrorAction Stop
         $files.Add($htmlPath)
+        $detailPath = Join-Path $OutputPath $detailFileName
+        Set-Content -LiteralPath $detailPath -Value $detailHtml -Encoding UTF8 -ErrorAction Stop
+        $files.Add($detailPath)
     }
     return $files.ToArray()
 }

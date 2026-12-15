@@ -306,61 +306,127 @@ function Add-HrrExchangeOnlineUserAttributes {
     }
 }
 
-function Get-HrrDirectoryInventory {
+function Get-HrrLdapDirectoryObjects {
     param(
-        [Parameter(Mandatory)][object[]]$Online,
+        [Parameter(Mandatory)][string]$Filter,
+        [Parameter(Mandatory)][string[]]$Properties,
         [AllowNull()][string]$DomainController,
         [AllowNull()][string]$SearchBase
     )
 
-    $adCommand = Get-Command Get-ADObject -ErrorAction SilentlyContinue
-    if ($adCommand) {
-        $all = [System.Collections.Generic.List[object]]::new()
-        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        $onlineOnly = @($Online)
-        for ($offset = 0; $offset -lt $onlineOnly.Count; $offset += 40) {
-            $end = [Math]::Min($offset + 39, $onlineOnly.Count - 1)
-            $filters = [System.Collections.Generic.List[string]]::new()
-            for ($index = $offset; $index -le $end; $index++) {
-                $recipient = $onlineOnly[$index]
-                $terms = [System.Collections.Generic.List[string]]::new()
-                foreach ($entry in @(
-                    @{ Attribute = 'mail'; Value = $recipient.PrimarySmtpAddress },
-                    @{ Attribute = 'msDS-ExternalDirectoryObjectId'; Value = $recipient.ExternalDirectoryObjectId },
-                    @{ Attribute = 'userPrincipalName'; Value = $recipient.UserPrincipalName },
-                    @{ Attribute = 'mailNickname'; Value = $recipient.Alias },
-                    @{ Attribute = 'sAMAccountName'; Value = $recipient.Alias }
-                )) {
-                    if ($entry.Value) {
-                        $escaped = Get-HrrLdapEscapedValue ([string]$entry.Value)
-                        $terms.Add("($($entry.Attribute)=$escaped)")
-                    }
-                }
-                $externalIdValues = @(Get-HrrAdExternalIdSearchValues $recipient)
-                if ($externalIdValues.Count -gt 1) {
-                    $escaped = Get-HrrLdapEscapedValue $externalIdValues[1]
-                    $terms.Add("(msDS-ExternalDirectoryObjectId=$escaped)")
-                }
-                foreach ($address in $recipient.EmailAddresses) {
-                    $text = [string]$address
-                    if ($text -match '^[A-Za-z][A-Za-z0-9-]*:') {
-                        $escaped = Get-HrrLdapEscapedValue $text
-                        $terms.Add("(proxyAddresses=$escaped)")
-                    }
-                }
-                if ($terms.Count -gt 0) {
-                    $filters.Add("(|$($terms -join ''))")
+    $serverPath = if ($DomainController) { "$DomainController/" } else { '' }
+    $rootDse = $null
+    $root = $null
+    $searcher = $null
+    $results = $null
+    try {
+        if (-not $SearchBase) {
+            $rootDse = [System.DirectoryServices.DirectoryEntry]::new("LDAP://${serverPath}RootDSE")
+            $SearchBase = [string]$rootDse.Properties['defaultNamingContext'].Value
+            if (-not $SearchBase) { throw 'The domain controller did not return a default naming context.' }
+        }
+        $root = [System.DirectoryServices.DirectoryEntry]::new("LDAP://$serverPath$SearchBase")
+        $searcher = [System.DirectoryServices.DirectorySearcher]::new($root)
+        $searcher.Filter = $Filter
+        $searcher.PageSize = 500
+        foreach ($property in @($Properties + 'distinguishedName')) {
+            [void]$searcher.PropertiesToLoad.Add($property)
+        }
+        $results = $searcher.FindAll()
+        foreach ($result in $results) {
+            $values = [ordered]@{}
+            foreach ($property in @($Properties + 'distinguishedName')) {
+                $items = @($result.Properties[$property] | ForEach-Object { $_ })
+                $values[$property] = if ($property -in @('objectClass', 'proxyAddresses')) {
+                    $items
+                } elseif ($items.Count -gt 0) {
+                    $items[0]
+                } else {
+                    $null
                 }
             }
-            if ($filters.Count -eq 0) { continue }
+            [pscustomobject]$values
+        }
+    } finally {
+        if ($null -ne $results) { $results.Dispose() }
+        if ($null -ne $searcher) { $searcher.Dispose() }
+        if ($null -ne $root) { $root.Dispose() }
+        if ($null -ne $rootDse) { $rootDse.Dispose() }
+    }
+}
+
+function Get-HrrDirectoryInventory {
+    param(
+        [Parameter(Mandatory)][object[]]$Online,
+        [object[]]$OnPrem = @(),
+        [AllowNull()][string]$DomainController,
+        [AllowNull()][string]$SearchBase,
+        [switch]$AdOnly
+    )
+
+    $adCommand = Get-Command Get-ADObject -ErrorAction SilentlyContinue
+    $ldapError = $null
+    $directoryResult = & {
+        $all = [System.Collections.Generic.List[object]]::new()
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $filters = [System.Collections.Generic.List[string]]::new()
+        foreach ($recipient in $Online) {
+            $terms = [System.Collections.Generic.List[string]]::new()
+            foreach ($entry in @(
+                @{ Attribute = 'mail'; Value = $recipient.PrimarySmtpAddress },
+                @{ Attribute = 'msDS-ExternalDirectoryObjectId'; Value = $recipient.ExternalDirectoryObjectId },
+                @{ Attribute = 'userPrincipalName'; Value = $recipient.UserPrincipalName },
+                @{ Attribute = 'mailNickname'; Value = $recipient.Alias },
+                @{ Attribute = 'sAMAccountName'; Value = $recipient.Alias }
+            )) {
+                if ($entry.Value) {
+                    $escaped = Get-HrrLdapEscapedValue ([string]$entry.Value)
+                    $terms.Add("($($entry.Attribute)=$escaped)")
+                }
+            }
+            $externalIdValues = @(Get-HrrAdExternalIdSearchValues $recipient)
+            if ($externalIdValues.Count -gt 1) {
+                $escaped = Get-HrrLdapEscapedValue $externalIdValues[1]
+                $terms.Add("(msDS-ExternalDirectoryObjectId=$escaped)")
+            }
+            foreach ($address in $recipient.EmailAddresses) {
+                $text = [string]$address
+                if ($text -match '^[A-Za-z][A-Za-z0-9-]*:') {
+                    $escaped = Get-HrrLdapEscapedValue $text
+                    $terms.Add("(proxyAddresses=$escaped)")
+                }
+            }
+            if ($terms.Count -gt 0) {
+                $filters.Add("(|$($terms -join ''))")
+            }
+        }
+        foreach ($recipient in $OnPrem) {
+            if ($recipient.DistinguishedName) {
+                $escaped = Get-HrrLdapEscapedValue $recipient.DistinguishedName
+                $filters.Add("(distinguishedName=$escaped)")
+            }
+        }
+        for ($offset = 0; $offset -lt $filters.Count; $offset += 40) {
+            $end = [Math]::Min($offset + 39, $filters.Count - 1)
             $parameters = @{
-                LDAPFilter = "(|$($filters -join ''))"
+                LDAPFilter = "(|$(($filters[$offset..$end]) -join ''))"
                 Properties = @('mail', 'proxyAddresses', 'userPrincipalName', 'mailNickname', 'sAMAccountName', 'msDS-ExternalDirectoryObjectId', 'objectClass', 'objectGUID', 'groupType', 'Enabled', 'targetAddress')
                 ErrorAction = 'Stop'
             }
-            if ($DomainController) { $parameters.Server = $DomainController }
-            if ($SearchBase) { $parameters.SearchBase = $SearchBase }
-            foreach ($directoryObject in @(Get-ADObject @parameters)) {
+            $objects = if ($adCommand) {
+                if ($DomainController) { $parameters.Server = $DomainController }
+                if ($SearchBase) { $parameters.SearchBase = $SearchBase }
+                @(Get-ADObject @parameters)
+            } else {
+                try {
+                    @(Get-HrrLdapDirectoryObjects -Filter $parameters.LDAPFilter -Properties $parameters.Properties `
+                        -DomainController $DomainController -SearchBase $SearchBase)
+                } catch {
+                    $ldapError = $_.Exception.Message
+                    break
+                }
+            }
+            foreach ($directoryObject in $objects) {
                 $snapshot = ConvertTo-HrrSnapshot -Recipient $directoryObject -Side OnPremises
                 $uniqueId = if ($snapshot.DistinguishedName) { $snapshot.DistinguishedName } else { $snapshot.Identity }
                 if ($uniqueId -and $seen.Add($uniqueId)) {
@@ -368,8 +434,15 @@ function Get-HrrDirectoryInventory {
                 }
             }
         }
-        return [pscustomobject]@{ Available = $true; Objects = $all.ToArray(); Source = 'ActiveDirectoryModule'; Error = $null }
+        if (-not $ldapError) {
+            $source = if ($adCommand) { 'ActiveDirectoryModule' } else { 'ActiveDirectoryLdap' }
+            [pscustomobject]@{ Available = $true; Objects = $all.ToArray(); Source = $source; Error = $null }
+        } else {
+            [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ActiveDirectoryLdap'; Error = $ldapError }
+        }
     }
+    if ($directoryResult.Available -or $AdOnly) { return $directoryResult }
+    Write-Warning "Active Directory LDAP lookup failed: $($directoryResult.Error). Trying the reduced Exchange directory inventory."
 
     $getUser = Get-Command Get-User -ErrorAction SilentlyContinue
     $getGroup = Get-Command Get-Group -ErrorAction SilentlyContinue
