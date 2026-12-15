@@ -16,6 +16,7 @@ function Get-HrrAdObjectMatch {
         [Parameter(Mandatory)][object[]]$DirectoryObjects
     )
 
+    $adExternalIdValues = @(Get-HrrAdExternalIdSearchValues $Recipient)
     foreach ($key in (Get-HrrCorrelationKeys $Recipient)) {
         $adCandidates = [System.Collections.Generic.List[object]]::new()
         foreach ($directoryObject in $DirectoryObjects) {
@@ -27,7 +28,11 @@ function Get-HrrAdObjectMatch {
                 default { @($directoryObject.ExchangeGuid) }
             }
             $matchedValues = @($values | ForEach-Object { $_ } | Where-Object {
-                (ConvertTo-HrrNormalizedString $_ -Smtp) -eq $key.Value
+                if ($key.Name -eq 'ExternalDirectoryObjectId') {
+                    $adExternalIdValues -contains (ConvertTo-HrrNormalizedString $_)
+                } else {
+                    (ConvertTo-HrrNormalizedString $_ -Smtp) -eq $key.Value
+                }
             })
             if ($matchedValues.Count -gt 0) {
                 $adCandidates.Add($directoryObject)
@@ -158,7 +163,7 @@ function Get-HrrProvisioningAssessment {
         $checks.Add("Recipient correlation is blocked by conflicting $($Record.IdentityConflict) values.")
     }
     if ($Record.Online.ExternalDirectoryObjectId -and $adObject.ADExternalDirectoryObjectId -and
-        $Record.Online.ExternalDirectoryObjectId -ne $adObject.ADExternalDirectoryObjectId) {
+        @(Get-HrrAdExternalIdSearchValues $Record.Online) -notcontains $adObject.ADExternalDirectoryObjectId) {
         $checks.Add('The Exchange Online ExternalDirectoryObjectId conflicts with the AD msDS-ExternalDirectoryObjectId value.')
     }
     if ($match.MatchMethod -eq 'ADAlias') {
@@ -666,14 +671,21 @@ function ConvertTo-HrrCountTable {
 }
 
 function ConvertTo-HrrDetailTable {
-    param([Parameter(Mandatory)][object[]]$Rows)
+    param(
+        [Parameter(Mandatory)][object[]]$Rows,
+        [switch]$Interactive
+    )
 
     $columns = @($Rows[0].PSObject.Properties.Name)
     $table = [System.Text.StringBuilder]::new()
-    [void]$table.Append('<table><thead><tr>')
+    [void]$table.Append($(if ($Interactive) { '<table id="all-recipient-table"><thead><tr>' } else { '<table><thead><tr>' }))
     foreach ($column in $columns) {
         $header = [System.Net.WebUtility]::HtmlEncode([string]$column)
-        [void]$table.Append("<th scope='col'>$header</th>")
+        if ($Interactive) {
+            [void]$table.Append("<th scope='col'><span>$header</span><button type='button' class='sort-button' hidden>$header</button></th>")
+        } else {
+            [void]$table.Append("<th scope='col'>$header</th>")
+        }
     }
     [void]$table.Append('</tr></thead><tbody>')
     foreach ($row in $Rows) {
@@ -777,10 +789,10 @@ function Export-HrrReports {
         $summaryCards = @(
             [pscustomobject]@{ Label = 'On-premises'; Value = $summary.OnPremisesDiscovered; Sub = 'Recipients discovered'; Tone = 'cyan' }
             [pscustomobject]@{ Label = 'Exchange Online'; Value = $summary.ExchangeOnlineDiscovered; Sub = 'Recipients discovered'; Tone = 'blue' }
-            [pscustomobject]@{ Label = 'Correlated'; Value = $summary.Correlated; Sub = 'High/medium/low confidence'; Tone = 'green' }
+            [pscustomobject]@{ Label = 'Correlated'; Value = $summary.Correlated; Sub = 'Identity linked; may have discrepancies'; Tone = 'green' }
             [pscustomobject]@{ Label = 'Matching'; Value = $summary.Matching; Sub = 'No detected discrepancies'; Tone = 'green' }
             [pscustomobject]@{ Label = 'Discrepancies'; Value = $summary.WithDiscrepancies; Sub = 'Recipients require review'; Tone = 'orange' }
-            [pscustomobject]@{ Label = 'Remediation eligible'; Value = $summary.RemediationEligible; Sub = 'Passed current checks'; Tone = 'purple' }
+            [pscustomobject]@{ Label = 'Remediation eligible'; Value = $summary.RemediationEligible; Sub = 'Eligible provisioning or selected actions'; Tone = 'purple' }
             [pscustomobject]@{ Label = 'Remediation attempts'; Value = $summary.RemediationAttempts; Sub = 'Authorized operations'; Tone = 'blue' }
             [pscustomobject]@{ Label = 'Remediation successes'; Value = $summary.RemediationSuccesses; Sub = 'Verified operations'; Tone = 'green' }
             [pscustomobject]@{ Label = 'Remediation failures'; Value = $summary.RemediationFailures; Sub = 'See audit log'; Tone = 'red' }
@@ -827,6 +839,111 @@ function Export-HrrReports {
                 $sections.Add('</div></section>')
             }
         }
+        $allDetailsHtml = if ($Records.Count -gt 0) {
+            $detailRows = @($Records | ForEach-Object { Get-HrrReportRow $_ })
+            $detailTable = ConvertTo-HrrDetailTable -Rows $detailRows -Interactive
+            @"
+<div id="detail-controls" class="detail-controls" hidden>
+<label for="detail-search">Filter recipients</label>
+<input id="detail-search" type="search" placeholder="Search recipient details">
+<label for="detail-column">Search column</label>
+<select id="detail-column"><option value="">All columns</option></select>
+<label for="detail-scenario">Scenario</label>
+<select id="detail-scenario"><option value="">All scenarios</option></select>
+<span id="detail-count" role="status" aria-live="polite"></span>
+</div>
+<p class="table-hint">Scroll horizontally to view all columns. Select a column heading to sort.</p>
+<div class="table-wrap" role="region" aria-label="All recipient details" tabindex="0">$detailTable</div>
+"@
+        } else {
+            '<div class="alert alert-info">No recipients to display.</div>'
+        }
+        $script = @'
+(function () {
+  var table = document.getElementById('all-recipient-table');
+  if (!table) return;
+  var controls = document.getElementById('detail-controls');
+  var search = document.getElementById('detail-search');
+  var column = document.getElementById('detail-column');
+  var scenario = document.getElementById('detail-scenario');
+  var count = document.getElementById('detail-count');
+  var headers = Array.prototype.slice.call(table.tHead.rows[0].cells);
+  var scenarioColumn = headers.findIndex(function (header) { return header.querySelector('span').textContent.trim() === 'DiscrepancyType'; });
+  var body = table.tBodies[0];
+  var rows = Array.prototype.map.call(body.rows, function (row, index) {
+    var values = Array.prototype.map.call(row.cells, function (cell) { return cell.textContent.trim(); });
+    return { element: row, values: values, searchValues: values.map(function (value) { return value.toLowerCase(); }), index: index };
+  });
+  var collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  var sortedColumn = -1;
+  var direction = 1;
+  var timer;
+  function filterRows() {
+    var query = search.value.trim().toLowerCase();
+    var selected = column.value;
+    var visible = 0;
+    rows.forEach(function (row) {
+      var matchesText = !query || (selected === '' ? row.searchValues.some(function (value) {
+        return value.indexOf(query) !== -1;
+      }) : row.searchValues[Number(selected)].indexOf(query) !== -1);
+      var matchesScenario = !scenario.value || row.values[scenarioColumn].split(';').some(function (value) {
+        return value.trim() === scenario.value;
+      });
+      var matches = matchesText && matchesScenario;
+      row.element.hidden = !matches;
+      if (matches) visible++;
+    });
+    count.textContent = 'Showing ' + visible + ' of ' + rows.length + ' recipients';
+  }
+  if (scenarioColumn >= 0) {
+    var scenarios = Object.create(null);
+    rows.forEach(function (row) {
+      row.values[scenarioColumn].split(';').forEach(function (value) {
+        value = value.trim();
+        if (value) scenarios[value] = true;
+      });
+    });
+    Object.keys(scenarios).sort(collator.compare).forEach(function (value) {
+      var option = document.createElement('option');
+      option.value = value;
+      option.textContent = value;
+      scenario.appendChild(option);
+    });
+  }
+  headers.forEach(function (header, index) {
+    var label = header.querySelector('span');
+    var button = header.querySelector('button');
+    var option = document.createElement('option');
+    option.value = String(index);
+    option.textContent = label.textContent;
+    column.appendChild(option);
+    button.addEventListener('click', function () {
+      direction = sortedColumn === index ? -direction : 1;
+      sortedColumn = index;
+      headers.forEach(function (item) { item.removeAttribute('aria-sort'); });
+      header.setAttribute('aria-sort', direction === 1 ? 'ascending' : 'descending');
+      rows.sort(function (a, b) {
+        var left = a.values[index], right = b.values[index];
+        if (!left || !right) return left ? -1 : right ? 1 : a.index - b.index;
+        return direction * collator.compare(left, right) || a.index - b.index;
+      });
+      var fragment = document.createDocumentFragment();
+      rows.forEach(function (row) { fragment.appendChild(row.element); });
+      body.appendChild(fragment);
+    });
+    label.hidden = true;
+    button.hidden = false;
+  });
+  search.addEventListener('input', function () {
+    clearTimeout(timer);
+    timer = setTimeout(filterRows, 150);
+  });
+  column.addEventListener('change', filterRows);
+  scenario.addEventListener('change', filterRows);
+  controls.hidden = false;
+  filterRows();
+}());
+'@
         $style = @'
 :root {
   --bg: #0f172a; --surface: #1e293b; --surface2: #334155; --border: #475569;
@@ -865,6 +982,12 @@ tr:hover td { background: rgba(59,130,246,.08); }
 .scenario { margin: 18px 0; }
 .scenario .section-title { overflow-wrap: anywhere; }
 .table-hint { margin: 0 0 8px; color: var(--muted); font-size: .82rem; }
+.detail-controls:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
+.detail-controls input, .detail-controls select { max-width: 100%; padding: 6px; color: var(--text); background: var(--surface2); border: 1px solid var(--border); border-radius: 4px; }
+.sort-button { padding: 0; color: inherit; background: none; border: 0; font: inherit; font-weight: 600; cursor: pointer; }
+.sort-button:not([hidden]) { display: inline; }
+th[aria-sort="ascending"] .sort-button::after { content: ' \2191'; }
+th[aria-sort="descending"] .sort-button::after { content: ' \2193'; }
 .alert { padding: 14px 16px; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--cyan); border-radius: 6px; }
 footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px solid var(--border); font-size: .82rem; }
 @media (max-width: 680px) { .header { position: static; padding: 16px; } .nav { top: 0; padding: 0 8px; } .container { padding: 16px 10px; } }
@@ -889,10 +1012,14 @@ footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px
 <section class="card" id="sync-status"><h2 class="section-title">Counts by synchronization status</h2><div class="table-wrap">$syncStatusCountsHtml</div></section>
 </div>
 <section id="recipient-details"><h2 class="section-title">Recipient details</h2>
+<section class="card scenario" id="all-recipient-details"><h3 class="section-title">All recipient details</h3>
+$allDetailsHtml
+</section>
+<h3 class="section-title">Details by scenario</h3>
 $($sections -join "`n")
 </section>
 <footer>Execution $executionIdHtml &middot; Started $startedAtHtml &middot; $modeHtml</footer>
-</main></body></html>
+</main><script>$script</script></body></html>
 "@
         $htmlPath = Join-Path $OutputPath "$base.html"
         Set-Content -LiteralPath $htmlPath -Value $html -Encoding UTF8 -ErrorAction Stop

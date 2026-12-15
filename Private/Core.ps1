@@ -101,6 +101,24 @@ function Get-HrrRecipientClass {
     return 'Unknown'
 }
 
+function Get-HrrAdExternalIdSearchValues {
+    param([Parameter(Mandatory)][object]$Recipient)
+
+    $id = $Recipient.ExternalDirectoryObjectId
+    if (-not $id) { return @() }
+    $values = @($id)
+    $parsed = [guid]::Empty
+    if ([guid]::TryParseExact($id, 'D', [ref]$parsed) -and $parsed -ne [guid]::Empty) {
+        $prefix = switch (Get-HrrRecipientFamily $Recipient) {
+            'Mailbox' { 'user' }
+            'MailUser' { 'user' }
+            'Group' { 'group' }
+        }
+        if ($prefix) { $values += "${prefix}_$id" }
+    }
+    return $values
+}
+
 function ConvertTo-HrrSnapshot {
     [CmdletBinding()]
     param(
@@ -273,8 +291,10 @@ function Get-HrrCorrelations {
             if ($matches.Count -eq 0) {
                 if ($key.Name -eq 'ExternalDirectoryObjectId') {
                     $adIdMatches = @(
-                        if ($directoryByExternalId.ContainsKey([string]$cloud.ExternalDirectoryObjectId)) {
-                            $directoryByExternalId[[string]$cloud.ExternalDirectoryObjectId]
+                        foreach ($adId in (Get-HrrAdExternalIdSearchValues $cloud)) {
+                            if ($directoryByExternalId.ContainsKey([string]$adId)) {
+                                $directoryByExternalId[[string]$adId]
+                            }
                         }
                     )
                     if ($adIdMatches.Count -gt 1) {
@@ -294,6 +314,9 @@ function Get-HrrCorrelations {
                             break
                         } elseif ($adMatchedRecipients.Count -eq 1) {
                             $candidate = $adMatchedRecipients[0]
+                            if ((Get-HrrRecipientFamily $candidate) -ne $cloudFamily) {
+                                continue
+                            }
                             $conflict = Test-HrrStrongIdentityConflict -Left $cloud -Right $candidate
                             if ($conflict) {
                                 $matchMethod = 'ADExternalDirectoryObjectId'
@@ -328,7 +351,7 @@ function Get-HrrCorrelations {
             if ($adForCandidate.Count -eq 1) {
                 $adExternalId = $adForCandidate[0].ADExternalDirectoryObjectId
                 if ($cloud.ExternalDirectoryObjectId -and $adExternalId -and
-                    $cloud.ExternalDirectoryObjectId -ne $adExternalId) {
+                    @(Get-HrrAdExternalIdSearchValues $cloud) -notcontains $adExternalId) {
                     $identityConflict = 'ADExternalDirectoryObjectId'
                     break
                 }
@@ -467,24 +490,28 @@ function Compare-HrrPair {
     $cloud = $Correlation.Online
     $local = $Correlation.OnPrem
     if ($cloud -and $local) {
-        $cloudGuid = $cloud.ExchangeGuid
-        $localGuid = $local.ExchangeGuid
-        if ($cloudGuid -like 'INVALID:*' -or $localGuid -like 'INVALID:*') {
-            Add-HrrScenario $scenarios 'InvalidExchangeGuid'
-        } elseif (-not $localGuid) {
-            Add-HrrScenario $scenarios 'ExchangeGuidMissingOnPremises'
-        } elseif (-not $cloudGuid) {
-            Add-HrrScenario $scenarios 'ExchangeGuidMissingOnline'
-        } elseif ($localGuid -ne $cloudGuid) {
-            Add-HrrScenario $scenarios 'ExchangeGuidMismatch'
+        if ((Get-HrrRecipientFamily $local) -eq 'Mailbox' -and (Get-HrrRecipientFamily $cloud) -eq 'Mailbox') {
+            $cloudGuid = $cloud.ExchangeGuid
+            $localGuid = $local.ExchangeGuid
+            if ($cloudGuid -like 'INVALID:*' -or $localGuid -like 'INVALID:*') {
+                Add-HrrScenario $scenarios 'InvalidExchangeGuid'
+            } elseif (-not $localGuid) {
+                Add-HrrScenario $scenarios 'ExchangeGuidMissingOnPremises'
+            } elseif (-not $cloudGuid) {
+                Add-HrrScenario $scenarios 'ExchangeGuidMissingOnline'
+            } elseif ($localGuid -ne $cloudGuid) {
+                Add-HrrScenario $scenarios 'ExchangeGuidMismatch'
+            }
         }
 
-        if ($local.RemoteRoutingAddress -and $cloud.OnlineRoutingAddress -and $local.RemoteRoutingAddress -ne $cloud.OnlineRoutingAddress) {
-            Add-HrrScenario $scenarios 'RemoteRoutingAddressMismatch'
-        } elseif (-not $local.RemoteRoutingAddress) {
-            Add-HrrScenario $scenarios 'RemoteRoutingAddressMissingOnPremises'
-        } elseif (-not $cloud.OnlineRoutingAddress) {
-            Add-HrrScenario $scenarios 'RemoteRoutingAddressMissingOnline'
+        if ($local.RecipientTypeDetails -match '^(?i)Remote.*Mailbox$') {
+            if ($local.RemoteRoutingAddress -and $cloud.OnlineRoutingAddress -and $local.RemoteRoutingAddress -ne $cloud.OnlineRoutingAddress) {
+                Add-HrrScenario $scenarios 'RemoteRoutingAddressMismatch'
+            } elseif (-not $local.RemoteRoutingAddress) {
+                Add-HrrScenario $scenarios 'RemoteRoutingAddressMissingOnPremises'
+            } elseif (-not $cloud.OnlineRoutingAddress) {
+                Add-HrrScenario $scenarios 'RemoteRoutingAddressMissingOnline'
+            }
         }
 
         if ($local.ExternalDirectoryObjectId -and $cloud.ExternalDirectoryObjectId -and $local.ExternalDirectoryObjectId -ne $cloud.ExternalDirectoryObjectId) {

@@ -233,6 +233,9 @@ function Invoke-HybridRecipientReconciliation {
             } catch {
                 $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'ActiveDirectory'; Error = $_.Exception.Message }
             }
+            if (-not $directory.Available) {
+                Write-Warning "Optional Active Directory identifier lookup failed: $($directory.Error). On-premises AD external IDs may be unavailable."
+            }
             $directoryInventoryLoadedForCorrelation = $true
         }
         Write-Progress -Id $progressId -Activity $progressActivity `

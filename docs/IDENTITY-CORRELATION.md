@@ -12,7 +12,16 @@ For each Exchange Online recipient, candidates must have a compatible recipient 
 6. Exchange GUID
 7. Alias
 
-When the optional AD lookup is available, the normalized Exchange Online `ExternalDirectoryObjectId` is compared with the AD `msDS-ExternalDirectoryObjectId`. A unique equality is a high-confidence correlation, including when the Exchange recipient's own property is unavailable. If either value is absent, the remaining matching strategies continue. A populated mismatch blocks lower-priority correlation and automatic remediation, and is reported for review. AD lookup remains optional and does not require the Active Directory PowerShell module.
+When the optional AD lookup is available, the normalized Exchange Online `ExternalDirectoryObjectId` is compared with the AD `msDS-ExternalDirectoryObjectId`. A unique equality is a high-confidence correlation, including when the Exchange recipient's own property is unavailable. For a valid, nonzero GUID, the lookup also recognizes `User_<GUID>` for mailbox/mail-user recipients and `Group_<GUID>` for groups, as described for [Microsoft Entra provisioning to AD](https://learn.microsoft.com/en-us/entra/identity/hybrid/cloud-sync/how-provisioning-to-active-directory-works#how-matching-works). Prefixes of the wrong type, unrecognized prefixes, and prefixes on malformed IDs are not stripped; different GUIDs remain conflicts. The report retains the AD value including its prefix. If either value is absent, the remaining matching strategies continue. A populated mismatch blocks lower-priority correlation and automatic remediation, and is reported for review. Correlation-time AD lookup uses the Active Directory PowerShell module; the reduced Exchange directory fallback is used for online-only provisioning assessment.
+
+The report's `OnPremADExternalDirectoryObjectId` is read from the AD attribute; it is not an alias for the cloud ID or source anchor. Correlation-time AD lookup uses `Get-ADObject` when the Active Directory module is available and searches using cloud identifiers and addresses, constrained by `-SearchBase` and `-DomainController` if supplied. A blank can mean the attribute is unpopulated, the lookup was unavailable or failed, the object was not returned by the search, or the object could not be uniquely associated. Check warnings and directory lookup status as well as the attribute itself. For a known object, an AD administrator can check it read-only:
+
+```powershell
+Get-ADObject -Identity '<distinguished-name>' -Properties msDS-ExternalDirectoryObjectId |
+    Select-Object DistinguishedName, msDS-ExternalDirectoryObjectId
+```
+
+The module does not populate or repair this AD attribute. Its absence alone is not proof of a sync failure and does not prevent lower-priority correlation; investigate the organization's directory synchronization configuration rather than manually copying IDs into AD.
 
 The first identifier with a unique compatible candidate establishes the correlation, and the method/confidence are retained on the report row. A duplicate value at the selected priority is ambiguous. A difference in populated `ExternalDirectoryObjectId` or immutable/source-anchor values blocks a lower-priority match and is reported as an identity conflict. Display names are never matching keys. Reusing an on-premises candidate for multiple cloud recipients marks the later match as many-to-one ambiguity.
 

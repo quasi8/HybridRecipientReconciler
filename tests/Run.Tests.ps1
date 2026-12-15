@@ -92,6 +92,86 @@ function Assert-Equal {
     Assert-Equal $result[0].IdentityConflict 'ADExternalDirectoryObjectId' `
         'A conflicting AD ExternalDirectoryObjectId must block lower-priority correlation'
 
+    $cloudObjectId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    $prefixedOnline = New-TestRecipient ExchangeOnline $cloudObjectId 'different@example.com' 'different' `
+        '44444444-4444-4444-4444-444444444444'
+    $prefixedAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = $adIdLocal.DistinguishedName
+        ObjectClass = @('top', 'person', 'user')
+        'msDS-ExternalDirectoryObjectId' = "User_$cloudObjectId"
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($prefixedOnline) -DirectoryObjects @($prefixedAd))
+    Assert-Equal $result[0].MatchMethod 'ADExternalDirectoryObjectId' `
+        'A User-prefixed AD ID must correlate by GUID even when SMTP and alias differ'
+    Assert-Equal (Compare-HrrPair $result[0]).OnPremADExternalDirectoryObjectId "user_$cloudObjectId" `
+        'The report must retain the AD attribute including its prefix'
+    $directIdLocal = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = $adIdLocal.DistinguishedName
+        ExternalDirectoryObjectId = $cloudObjectId
+        RecipientTypeDetails = 'RemoteUserMailbox'
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($directIdLocal) -Online @($prefixedOnline) -DirectoryObjects @($prefixedAd))
+    Assert-Equal $result[0].MatchMethod 'ExternalDirectoryObjectId' `
+        'A matching prefixed AD ID must not conflict with a direct Exchange ID match'
+    $adMatch = Get-HrrAdObjectMatch -Recipient $prefixedOnline -DirectoryObjects @($prefixedAd)
+    Assert-Equal $adMatch.MatchMethod 'ADExternalDirectoryObjectId' `
+        'Provisioning assessment must match User-prefixed AD IDs'
+    $bareAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=Duplicate,OU=Users,DC=example,DC=com'
+        'msDS-ExternalDirectoryObjectId' = $cloudObjectId
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($prefixedOnline) `
+        -DirectoryObjects @($prefixedAd, $bareAd))
+    Assert-Equal $result[0].IdentityConflict 'DuplicateADExternalDirectoryObjectId' `
+        'Prefixed and unprefixed duplicates must remain ambiguous'
+
+    $sameSmtpOnline = New-TestRecipient ExchangeOnline $cloudObjectId 'ad-id@example.com' 'ad-id' `
+        '44444444-4444-4444-4444-444444444444'
+    $wrongPrefixedAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = $adIdLocal.DistinguishedName
+        'msDS-ExternalDirectoryObjectId' = 'User_ffffffff-ffff-ffff-ffff-ffffffffffff'
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($sameSmtpOnline) -DirectoryObjects @($wrongPrefixedAd))
+    Assert-Equal $result[0].IdentityConflict 'ADExternalDirectoryObjectId' `
+        'A different prefixed GUID must block SMTP correlation'
+    $wrongTypeAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = $adIdLocal.DistinguishedName
+        'msDS-ExternalDirectoryObjectId' = "Group_$cloudObjectId"
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($sameSmtpOnline) -DirectoryObjects @($wrongTypeAd))
+    Assert-Equal $result[0].IdentityConflict 'ADExternalDirectoryObjectId' `
+        'A Group-prefixed ID must not match a mailbox'
+    $unknownPrefixAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = $adIdLocal.DistinguishedName
+        'msDS-ExternalDirectoryObjectId' = "Other_$cloudObjectId"
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($sameSmtpOnline) -DirectoryObjects @($unknownPrefixAd))
+    Assert-Equal $result[0].IdentityConflict 'ADExternalDirectoryObjectId' `
+        'Unrecognized prefixes must not be stripped'
+    Assert-Equal (@(Get-HrrAdExternalIdSearchValues (New-TestRecipient ExchangeOnline 'not-a-guid' '' '' '' )).Count) 1 `
+        'Malformed IDs must not gain a prefixed search alternative'
+
+    $groupLocal = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=Group,OU=Groups,DC=example,DC=com'
+        RecipientTypeDetails = 'MailUniversalSecurityGroup'
+    }) -Side OnPremises
+    $groupOnline = New-TestRecipient ExchangeOnline $cloudObjectId 'group@example.com' 'group' '' 'MailUniversalSecurityGroup'
+    $groupAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = $groupLocal.DistinguishedName
+        ObjectClass = 'group'
+        'msDS-ExternalDirectoryObjectId' = "Group_$cloudObjectId"
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($groupLocal) -Online @($groupOnline) -DirectoryObjects @($groupAd))
+    Assert-Equal $result[0].MatchMethod 'ADExternalDirectoryObjectId' `
+        'A Group-prefixed AD ID must correlate with a group'
+    $wrongFamilyLocal = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = $groupLocal.DistinguishedName
+        RecipientTypeDetails = 'RemoteUserMailbox'
+    }) -Side OnPremises
+    $result = @(Get-HrrCorrelations -OnPrem @($wrongFamilyLocal) -Online @($groupOnline) -DirectoryObjects @($groupAd))
+    Assert-Equal $result[0].MatchConfidence 'None' `
+        'An AD ID match must not bypass recipient family compatibility'
+
     $script:HrrRequestedAdProperties = @()
     $script:HrrObservedAdFilter = $null
     function Get-ADObject {
@@ -112,6 +192,11 @@ function Assert-Equal {
         'AD inventory must request msDS-ExternalDirectoryObjectId when the optional AD cmdlet exists'
     Assert-Equal ($script:HrrObservedAdFilter.Contains('msDS-ExternalDirectoryObjectId=cloud-ad-id')) $true `
         'AD inventory must be able to find a directory object by its external directory ID'
+    $null = Get-HrrDirectoryInventory -Online @($prefixedOnline, $groupOnline)
+    Assert-Equal ($script:HrrObservedAdFilter.Contains("msDS-ExternalDirectoryObjectId=user_$cloudObjectId")) $true `
+        'AD lookup must include the User-prefixed GUID'
+    Assert-Equal ($script:HrrObservedAdFilter.Contains("msDS-ExternalDirectoryObjectId=group_$cloudObjectId")) $true `
+        'AD lookup must include the Group-prefixed GUID'
     Remove-Item Function:\Get-ADObject -ErrorAction Stop
 
     $duplicate = New-TestRecipient OnPremises 'same-id' 'alex@example.com' 'alex' '11111111-1111-1111-1111-111111111111' 'RemoteUserMailbox'
@@ -154,6 +239,21 @@ function Assert-Equal {
     $differentName = New-TestRecipient ExchangeOnline 'cloud-other' 'nobody@example.com' 'nobody' '22222222-2222-2222-2222-222222222222' 'UserMailbox' 'Alex Example'
     $result = @(Get-HrrCorrelations -OnPrem @($local) -Online @($differentName))
     Assert-Equal $result[0].MatchConfidence 'None' 'Display name alone must never correlate'
+
+    $localGroup = New-TestRecipient OnPremises '' 'group@example.com' 'group' '' 'MailUniversalDistributionGroup'
+    $onlineGroup = New-TestRecipient ExchangeOnline 'group-id' 'group@example.com' 'group' '' 'MailUniversalDistributionGroup'
+    $groupRecord = Compare-HrrPair @(Get-HrrCorrelations -OnPrem @($localGroup) -Online @($onlineGroup))[0]
+    Assert-Equal $groupRecord.ReconciliationStatus 'Match' `
+        'A matching group must not require mailbox GUIDs or remote routing addresses'
+    $onlineGroup.Alias = 'different'
+    $groupRecord = Compare-HrrPair @(Get-HrrCorrelations -OnPrem @($localGroup) -Online @($onlineGroup))[0]
+    Assert-Equal ($groupRecord.DiscrepancyType -contains 'AliasMismatch') $true `
+        'Non-mailbox recipients must still report applicable discrepancies'
+    $missingMailboxValues = Compare-HrrPair @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($adIdOnline))[0]
+    Assert-Equal ($missingMailboxValues.DiscrepancyType -contains 'ExchangeGuidMissingOnPremises') $true `
+        'Missing mailbox GUIDs must still be reported'
+    Assert-Equal ($missingMailboxValues.DiscrepancyType -contains 'RemoteRoutingAddressMissingOnPremises') $true `
+        'Missing remote mailbox routing addresses must still be reported'
 
     $badGuid = New-TestRecipient ExchangeOnline 'guid-test' 'guid@example.com' 'guid' 'not-a-guid'
     $snapshot = ConvertTo-HrrSnapshot -Recipient $badGuid.Raw -Side ExchangeOnline
@@ -213,6 +313,23 @@ function Assert-Equal {
         'Suitable existing AD user should be eligible for recipient enablement'
     Assert-Equal $record.AdObjectStatus 'ExistingADAccountWithoutExchangeRecipient' `
         'Existing AD object classification must be reported separately'
+
+    $prefixedProvisioningOnline = $onlineForProvisioning.Raw | Select-Object *
+    $prefixedProvisioningOnline.ExternalDirectoryObjectId = $cloudObjectId
+    $prefixedProvisioningOnline = ConvertTo-HrrSnapshot -Recipient $prefixedProvisioningOnline -Side ExchangeOnline
+    $prefixedProvisioningAd = $adUser.Raw | Select-Object *
+    $prefixedProvisioningAd | Add-Member -NotePropertyName 'msDS-ExternalDirectoryObjectId' `
+        -NotePropertyValue "User_$cloudObjectId"
+    $prefixedProvisioningAd = ConvertTo-HrrSnapshot -Recipient $prefixedProvisioningAd -Side OnPremises
+    $prefixedProvisioningRecord = Compare-HrrPair ([pscustomobject]@{
+        OnPrem = $null; Online = $prefixedProvisioningOnline; MatchMethod = $null
+        MatchConfidence = 'None'; IdentityConflict = $null; Scenario = @('OnlyInExchangeOnline')
+    })
+    Get-HrrProvisioningAssessment -Record $prefixedProvisioningRecord `
+        -DirectoryInventory ([pscustomobject]@{ Available = $true; Objects = @($prefixedProvisioningAd); Source = 'ActiveDirectoryModule'; Error = $null }) `
+        -OnPremRecipients @() -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com'
+    Assert-Equal $prefixedProvisioningRecord.RemediationEligible $true `
+        'A matching User-prefixed ID must not create a false provisioning conflict'
 
     $conflictingAdUser = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
         DistinguishedName = 'CN=Alex,OU=Users,DC=example,DC=com'
@@ -274,6 +391,10 @@ function Assert-Equal {
             $html.Contains('--bg: #0f172a') -and $html.Contains('class="header"') -and
             $html.Contains('id="recipient-details"') -and $html.Contains('Remediation successes')) $true `
             'HTML must use the dashboard, navigation, dark palette, and responsive report structure'
+        Assert-Equal ($html.Contains('id="all-recipient-table"') -and $html.Contains('id="detail-search"') -and
+            $html.Contains('id="detail-column"') -and $html.Contains('id="detail-scenario"') -and
+            $html.Contains('class=''sort-button''')) $true `
+            'The all-recipient table must provide filtering and sortable column controls'
 
         $countOutput = Join-Path $testOutput 'counts'
         Export-HrrReports -Records @($record, $record) -Metadata $metadata -OutputPath $countOutput `
@@ -315,6 +436,27 @@ function Assert-Equal {
             'Recipient details must HTML-encode values'
         Assert-Equal ([string]$escapedDetailXml.table.tbody.tr.td[1]) '' `
             'Recipient details must retain empty cells'
+
+        $scenarioRecords = @(
+            ($record | Select-Object *)
+            ($record | Select-Object *)
+            ($record | Select-Object *)
+        )
+        $scenarioRecords[0].DiscrepancyType = @('OnlyInExchangeOnline', 'ManualInvestigationRequired')
+        $scenarioRecords[1].DiscrepancyType = @('OnlyInExchangeOnline')
+        $scenarioRecords[2].DiscrepancyType = @('ManualInvestigationRequired')
+        $scenarioOutput = Join-Path $testOutput 'overlapping-scenarios'
+        Export-HrrReports -Records $scenarioRecords -Metadata $metadata -OutputPath $scenarioOutput `
+            -Format HTML -IncludeTimestamp:$false | Out-Null
+        $scenarioHtml = Get-Content -LiteralPath (Join-Path $scenarioOutput 'HybridRecipientReconciliation.html') -Raw
+        foreach ($scenarioName in @('OnlyInExchangeOnline', 'ManualInvestigationRequired')) {
+            $sectionPattern = "<section class='card scenario' id='scenario-$scenarioName'>"
+            Assert-Equal ([regex]::Matches($scenarioHtml, [regex]::Escape($sectionPattern)).Count) 1 `
+                "Each scenario must have exactly one detail section"
+            $countPattern = "<tr><td>$scenarioName</td><td>2</td></tr>"
+            Assert-Equal ([regex]::Matches($scenarioHtml, [regex]::Escape($countPattern)).Count) 1 `
+                "Scenario counts must include each associated recipient once"
+        }
 
         $emptyOutput = Join-Path $testOutput 'empty'
         Export-HrrReports -Records @() -Metadata $metadata -OutputPath $emptyOutput `

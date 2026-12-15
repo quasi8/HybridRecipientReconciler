@@ -336,6 +336,11 @@ function Get-HrrDirectoryInventory {
                         $terms.Add("($($entry.Attribute)=$escaped)")
                     }
                 }
+                $externalIdValues = @(Get-HrrAdExternalIdSearchValues $recipient)
+                if ($externalIdValues.Count -gt 1) {
+                    $escaped = Get-HrrLdapEscapedValue $externalIdValues[1]
+                    $terms.Add("(msDS-ExternalDirectoryObjectId=$escaped)")
+                }
                 foreach ($address in $recipient.EmailAddresses) {
                     $text = [string]$address
                     if ($text -match '^[A-Za-z][A-Za-z0-9-]*:') {

@@ -6,9 +6,9 @@ Reports allow multiple scenario labels on a recipient; no single discrepancy hid
 |---|---|
 | `MatchingNoDiscrepancies` | A unique compatible correlation with no detected comparison discrepancy. |
 | `ExchangeGuidMismatch` | Both valid GUIDs differ; do not infer which is correct from presence alone. |
-| `ExchangeGuidMissingOnPremises` / `ExchangeGuidMissingOnline` | One side has no Exchange GUID. Invalid GUID values have their own label. |
+| `ExchangeGuidMissingOnPremises` / `ExchangeGuidMissingOnline` | One side of a mailbox pair has no Exchange GUID. Invalid GUID values have their own label. |
 | `RemoteRoutingAddressMismatch` | On-premises remote route and cloud external email address differ. |
-| `RemoteRoutingAddressMissingOnPremises` / `RemoteRoutingAddressMissingOnline` | One side lacks the corresponding routing value. |
+| `RemoteRoutingAddressMissingOnPremises` / `RemoteRoutingAddressMissingOnline` | A pair with an on-premises remote mailbox lacks the corresponding routing value. |
 | `OnlyOnPremises` / `OnlyInExchangeOnline` | No unique cross-environment match was established. |
 | `DuplicateOrAmbiguousMatch` | Duplicate identifier or a one-to-many/many-to-one candidate. Manual resolution is required. |
 | `ExternalDirectoryObjectIdMismatch` | Strong online/on-prem identity values conflict. |
