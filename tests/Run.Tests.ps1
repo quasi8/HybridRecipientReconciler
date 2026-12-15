@@ -604,13 +604,14 @@ function Assert-Equal {
     }
     Import-Module $mockExoModule -NoClobber
     $script:HrrMockModulePrefix = ''
+    $script:HrrMockModuleName = '/mock/HrrMockExchangeOnline'
     function Get-ConnectionInformation {
         [CmdletBinding()]
         param()
         [pscustomobject]@{
             State = 'Connected'
             ConnectionUsedForInbuiltCmdlets = $true
-            ModuleName = '/mock/HrrMockExchangeOnline'
+            ModuleName = $script:HrrMockModuleName
             ModulePrefix = $script:HrrMockModulePrefix
             IsEopSession = $false
         }
@@ -627,9 +628,9 @@ function Assert-Equal {
     try {
         function Get-Command {
             [CmdletBinding()]
-            param([string]$Name)
+            param([string]$Name,[switch]$All)
             if ($Name -eq 'Get-ADObject') { return }
-            Microsoft.PowerShell.Core\Get-Command -Name $Name -ErrorAction $ErrorActionPreference
+            Microsoft.PowerShell.Core\Get-Command -Name $Name -All:$All -ErrorAction $ErrorActionPreference
         }
         function Get-HrrLdapDirectoryObjects {
             param([string]$Filter,[string[]]$Properties,[string]$DomainController,[string]$SearchBase)
@@ -658,6 +659,147 @@ function Assert-Equal {
         $script:HrrMockOnPrem = @($localWithDn)
         $script:HrrMockOnline = @($onlineWithId)
         try {
+            $savedRecipientFunction = (Get-Command Get-Recipient -ErrorAction Stop).ScriptBlock
+            $savedSetterFunction = (Get-Command Set-RemoteMailbox -ErrorAction Stop).ScriptBlock
+            Remove-Item Function:\Get-Recipient -ErrorAction Stop
+            Remove-Item Function:\Set-RemoteMailbox -ErrorAction Stop
+            $onPremForCollision = $localWithDn | Select-Object *
+            $onPremForCollision.ExternalDirectoryObjectId = $null
+            $onPremForCollision.ExchangeGuid = $null
+            $onPremModule = New-Module -Name 'HrrTestOnPremises' -ArgumentList $onPremForCollision -ScriptBlock {
+                param($recipient)
+                $script:recipient = $recipient
+                function Get-Recipient {
+                    [CmdletBinding()]
+                    param([string]$ResultSize,[string]$Identity)
+                    return $script:recipient
+                }
+                function Set-RemoteMailbox {
+                    [CmdletBinding()]
+                    param([string]$Identity,[string]$RemoteRoutingAddress)
+                    $script:recipient.RemoteRoutingAddress = $RemoteRoutingAddress
+                }
+                function Get-RemoteMailbox {
+                    [CmdletBinding()]
+                    param([string]$Identity)
+                    return $script:recipient
+                }
+                Export-ModuleMember -Function Get-Recipient, Set-RemoteMailbox, Get-RemoteMailbox
+            }
+            $cloudModule = New-Module -Name 'tmpEXO_HrrCollision' -ArgumentList $onlineWithId -ScriptBlock {
+                param($recipient)
+                $script:recipient = $recipient
+                function Get-Recipient {
+                    [CmdletBinding()]
+                    param([string]$ResultSize,[string]$Identity)
+                    return $script:recipient
+                }
+                function Set-RemoteMailbox {
+                    [CmdletBinding()]
+                    param([string]$Identity,[string]$RemoteRoutingAddress)
+                    throw 'The cloud setter must never be invoked.'
+                }
+                function Get-RemoteMailbox {
+                    [CmdletBinding()]
+                    param([string]$Identity)
+                    throw 'The cloud verification command must never be invoked.'
+                }
+                Export-ModuleMember -Function Get-Recipient, Set-RemoteMailbox, Get-RemoteMailbox
+            }
+            $otherOnPremModule = New-Module -Name 'HrrTestOtherOnPremises' -ScriptBlock {
+                function Get-Recipient {
+                    [CmdletBinding()]
+                    param([string]$ResultSize)
+                }
+                Export-ModuleMember -Function Get-Recipient
+            }
+            try {
+                Import-Module $onPremModule
+                Import-Module $cloudModule
+                Assert-Equal (Get-Command Get-Recipient).ModuleName 'tmpEXO_HrrCollision' `
+                    'The collision fixture must put the cloud command first'
+                $collisionReport = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
+                    -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'command-collision') -LogPath ''
+                Assert-Equal $collisionReport.Records[0].MatchMethod 'ADExternalDirectoryObjectId' `
+                    'Cloud command shadowing must not replace the on-premises inventory'
+                Assert-Equal $collisionReport.Records[0].OnPremADExternalDirectoryObjectId "user_$cloudObjectId" `
+                    'The correct on-premises DN must populate the AD ID in a full report'
+                Assert-Equal ([bool]$collisionReport.Records[0].OnPremExchangeGuid) $false `
+                    'An absent on-premises Exchange GUID must not be copied from the cloud'
+                Assert-Equal ($collisionReport.Records[0].DiscrepancyType -contains 'ExchangeGuidMissingOnPremises') $true `
+                    'An absent on-premises Exchange GUID must be reported as a discrepancy'
+                $repair = Invoke-HrrRepairRemoteRoutingAddress -Record $collisionReport.Records[0] `
+                    -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com' -ExecutionId 'test'
+                Assert-Equal $repair.Status 'Success' 'Repair must use the on-premises setter and verification command'
+
+                Remove-Module -ModuleInfo $onPremModule
+                function Get-PSSession {
+                    [CmdletBinding()]
+                    param([string]$State)
+                    return @()
+                }
+                try {
+                    $cloudOnlyContext = [pscustomobject]@{ OnPremisesConnected = $true }
+                    $null = @(Connect-HrrOnPremisesExchange -Configuration ([pscustomobject]@{
+                        OnPremisesExchangeUri = $null
+                    }) -Context $cloudOnlyContext 3>&1)
+                    Assert-Equal $cloudOnlyContext.OnPremisesConnected $false `
+                        'A pre-existing cloud command must not be treated as an on-premises connection'
+                } finally {
+                    Remove-Item Function:\Get-PSSession -ErrorAction Stop
+                }
+                $partial = Invoke-HybridRecipientReconciliation -Context $context -Mode WhatIf `
+                    -CreateMissingOnPremObjects -ReportFormat CSV `
+                    -OutputPath (Join-Path $integrationOutput 'cloud-command-only') -LogPath ''
+                Assert-Equal $partial.OnPremisesDiscovered 0 'A cloud-only Get-Recipient must not supply on-premises inventory'
+                Assert-Equal $partial.RetrievalErrorCount 1 'A cloud-only Get-Recipient must surface a retrieval error'
+                Assert-Equal (@($partial.Records | Where-Object Online)[0].RemediationStatus) 'SkippedIncompleteInventory' `
+                    'A cloud-only Get-Recipient must block remediation'
+                $repairError = $null
+                try {
+                    Invoke-HrrRepairRemoteRoutingAddress -Record $collisionReport.Records[0] `
+                        -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com' -ExecutionId 'test' | Out-Null
+                } catch { $repairError = $_.Exception.Message }
+                Assert-Equal ($repairError -like "*on-premises 'Set-RemoteMailbox' command is unavailable*") $true `
+                    'A cloud-only setter must not be used for remediation'
+
+                Import-Module $onPremModule
+                Assert-Equal (Get-Command Get-Recipient).ModuleName 'HrrTestOnPremises' `
+                    'The reverse collision fixture must put the on-premises command first'
+                Assert-Equal (Get-HrrOnPremisesCommand -Name 'Get-Recipient').ModuleName 'HrrTestOnPremises' `
+                    'Command selection must not depend on import order'
+                $alternateCloudModule = New-Module -Name 'HrrTestAlternateOnline' -ScriptBlock {
+                    function Get-Recipient {
+                        [CmdletBinding()]
+                        param([string]$ResultSize)
+                    }
+                    Export-ModuleMember -Function Get-Recipient
+                }
+                try {
+                    Import-Module $alternateCloudModule
+                    $script:HrrMockModuleName = '/mock/HrrTestAlternateOnline'
+                    Assert-Equal (Get-HrrOnPremisesCommand -Name 'Get-Recipient').ModuleName 'HrrTestOnPremises' `
+                        'Connection module identity must exclude cloud commands without a tmpEXO prefix'
+                    $script:HrrMockModuleName = $null
+                    $identityError = $null
+                    try { Get-HrrOnPremisesCommand -Name 'Get-Recipient' | Out-Null } catch { $identityError = $_.Exception.Message }
+                    Assert-Equal ($identityError -like '*no module identity*') $true `
+                        'An online connection with unknown module identity must fail closed'
+                } finally {
+                    $script:HrrMockModuleName = '/mock/HrrMockExchangeOnline'
+                    Remove-Module -ModuleInfo $alternateCloudModule -Force -ErrorAction SilentlyContinue
+                }
+                Import-Module $otherOnPremModule
+                $ambiguousError = $null
+                try { Get-HrrOnPremisesCommand -Name 'Get-Recipient' | Out-Null } catch { $ambiguousError = $_.Exception.Message }
+                Assert-Equal ($ambiguousError -like '*Multiple possible on-premises*') $true `
+                    'Multiple plausible on-premises commands must fail closed'
+            } finally {
+                Remove-Module -ModuleInfo $otherOnPremModule, $onPremModule, $cloudModule -Force -ErrorAction SilentlyContinue
+                Set-Item Function:\Get-Recipient -Value $savedRecipientFunction
+                Set-Item Function:\Set-RemoteMailbox -Value $savedSetterFunction
+            }
+
             $ldapReport = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
                 -DomainController 'dc.example.com' -SearchBase 'OU=Users,DC=example,DC=com' `
                 -ReportFormat Both -OutputPath (Join-Path $integrationOutput 'ldap') -IncludeTimestamp:$false -LogPath ''

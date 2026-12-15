@@ -257,7 +257,12 @@ function Get-HrrProvisioningAssessment {
         $checks.Add('An on-premises Exchange recipient already uses this Exchange GUID.')
     }
 
-    $enableCommand = Get-Command $handler.Cmdlet -ErrorAction SilentlyContinue
+    try {
+        $enableCommand = Get-HrrOnPremisesCommand -Name $handler.Cmdlet -Optional
+    } catch {
+        $enableCommand = $null
+        $checks.Add($_.Exception.Message)
+    }
     if (-not $enableCommand) {
         $checks.Add("Required Exchange cmdlet '$($handler.Cmdlet)' is unavailable.")
     } else {
@@ -281,14 +286,19 @@ function Get-HrrProvisioningAssessment {
             if ($kindSwitch -and -not $enableCommand.Parameters.ContainsKey($kindSwitch)) {
                 $checks.Add("Exchange cmdlet does not support required recipient-type switch '$kindSwitch'.")
             }
-            $setter = Get-Command Set-RemoteMailbox -ErrorAction SilentlyContinue
+            $setterName = 'Set-RemoteMailbox'
         } else {
             $setterName = switch ($handler.Cmdlet) {
                 'Enable-MailUser' { 'Set-MailUser' }
                 'Enable-MailContact' { 'Set-MailContact' }
                 'Enable-DistributionGroup' { 'Set-DistributionGroup' }
             }
-            $setter = Get-Command $setterName -ErrorAction SilentlyContinue
+        }
+        try {
+            $setter = Get-HrrOnPremisesCommand -Name $setterName -Optional
+        } catch {
+            $setter = $null
+            $checks.Add($_.Exception.Message)
         }
         if (-not $setter) {
             $checks.Add('The required Exchange recipient setter is unavailable.')
@@ -389,19 +399,20 @@ function Invoke-HrrCreateExistingAdRecipient {
         default { throw "No safe provisioning handler exists for '$($Record.Online.RecipientTypeDetails)'." }
     }
 
-    $command = Get-Command $handler.Cmdlet -ErrorAction Stop
-    foreach ($key in @($params.Keys)) {
-        if (-not $command.Parameters.ContainsKey($key)) {
-            throw "Required Exchange enablement parameter '$key' is unavailable."
-        }
-    }
-    & $handler.Cmdlet @params
-
+    $command = Get-HrrOnPremisesCommand -Name $handler.Cmdlet
     $setterName = switch ($handler.Cmdlet) {
         'Enable-RemoteMailbox' { 'Set-RemoteMailbox' }
         'Enable-MailUser' { 'Set-MailUser' }
         'Enable-MailContact' { 'Set-MailContact' }
         'Enable-DistributionGroup' { 'Set-DistributionGroup' }
+    }
+    $setterCommand = Get-HrrOnPremisesCommand -Name $setterName
+    $verifyName = if ($handler.Cmdlet -eq 'Enable-RemoteMailbox') { 'Get-RemoteMailbox' } else { 'Get-Recipient' }
+    $verifyCommand = Get-HrrOnPremisesCommand -Name $verifyName
+    foreach ($key in @($params.Keys)) {
+        if (-not $command.Parameters.ContainsKey($key)) {
+            throw "Required Exchange enablement parameter '$key' is unavailable."
+        }
     }
     $setterParameters = @{
         Identity = $identity
@@ -417,19 +428,14 @@ function Invoke-HrrCreateExistingAdRecipient {
     } elseif ($Record.Online.ExternalEmailAddress) {
         $setterParameters.ExternalEmailAddress = $Record.Online.ExternalEmailAddress
     }
-    $setterCommand = Get-Command $setterName -ErrorAction Stop
     foreach ($key in @($setterParameters.Keys)) {
         if (-not $setterCommand.Parameters.ContainsKey($key)) {
             throw "Required Exchange setter parameter '$key' is unavailable."
         }
     }
-    & $setterName @setterParameters
-
-    $verified = if ($handler.Cmdlet -eq 'Enable-RemoteMailbox') {
-        Get-RemoteMailbox -Identity $identity -ErrorAction Stop
-    } else {
-        Get-Recipient -Identity $identity -ErrorAction Stop
-    }
+    & $command @params
+    & $setterCommand @setterParameters
+    $verified = & $verifyCommand -Identity $identity -ErrorAction Stop
     if (-not $verified) {
         throw 'Exchange recipient provisioning returned without a retrievable recipient.'
     }
@@ -473,13 +479,14 @@ function Invoke-HrrRepairRemoteRoutingAddress {
     if ($expected -notmatch '^[^@\s]+@[^@\s]+$') {
         throw 'The derived remote routing address is invalid.'
     }
-    $command = Get-Command Set-RemoteMailbox -ErrorAction Stop
+    $command = Get-HrrOnPremisesCommand -Name 'Set-RemoteMailbox'
+    $verifyCommand = Get-HrrOnPremisesCommand -Name 'Get-RemoteMailbox'
     if (-not $command.Parameters.ContainsKey('RemoteRoutingAddress')) {
         throw 'Set-RemoteMailbox does not support RemoteRoutingAddress in this Exchange environment.'
     }
     $before = $Record.OnPrem.RemoteRoutingAddress
-    Set-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -RemoteRoutingAddress $expected -ErrorAction Stop
-    $verified = Get-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -ErrorAction Stop
+    & $command -Identity $Record.OnPrem.DistinguishedName -RemoteRoutingAddress $expected -ErrorAction Stop
+    $verified = & $verifyCommand -Identity $Record.OnPrem.DistinguishedName -ErrorAction Stop
     $after = ConvertTo-HrrNormalizedString (Get-HrrProperty $verified @('RemoteRoutingAddress')) -Smtp
     if ($after -ne $expected.ToLowerInvariant()) {
         throw "Remote routing address verification failed; expected '$expected', received '$after'."
@@ -521,13 +528,14 @@ function Invoke-HrrRepairExchangeGuid {
     if (-not $guid -or $guid -like 'INVALID:*') {
         throw 'The selected authoritative Exchange Online GUID is missing or invalid.'
     }
-    $command = Get-Command Set-RemoteMailbox -ErrorAction Stop
+    $command = Get-HrrOnPremisesCommand -Name 'Set-RemoteMailbox'
+    $verifyCommand = Get-HrrOnPremisesCommand -Name 'Get-RemoteMailbox'
     if (-not $command.Parameters.ContainsKey('ExchangeGuid')) {
         throw 'Set-RemoteMailbox does not support ExchangeGuid in this Exchange environment.'
     }
     $before = $Record.OnPrem.ExchangeGuid
-    Set-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -ExchangeGuid ([guid]$guid) -ErrorAction Stop
-    $verified = Get-RemoteMailbox -Identity $Record.OnPrem.DistinguishedName -ErrorAction Stop
+    & $command -Identity $Record.OnPrem.DistinguishedName -ExchangeGuid ([guid]$guid) -ErrorAction Stop
+    $verified = & $verifyCommand -Identity $Record.OnPrem.DistinguishedName -ErrorAction Stop
     $after = ConvertTo-HrrGuid (Get-HrrProperty $verified @('ExchangeGuid'))
     if ($after -ne $guid) {
         throw "Exchange GUID verification failed; expected '$guid', received '$after'."

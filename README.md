@@ -52,6 +52,8 @@ The certificate is resolved from the executing account's certificate store by Ex
 
 `Connect-HybridRecipientEnvironment` supports certificate, managed identity, interactive, and device-code authentication. The module reuses an existing connected Exchange Online session and existing Exchange Management Shell cmdlets. It creates a remote session only when `-OnPremisesExchangeUri` is supplied and removes only sessions it created.
 
+On-premises Exchange commands are selected separately from Exchange Online commands, regardless of import order. If the on-premises command is unavailable or multiple possible commands are present, inventory or remediation fails safely instead of selecting an ambiguous command. Remove conflicting sessions or modules and retry.
+
 Cloud choices are `Commercial`, `GCC`, `GCCHigh`, and `DoD`. Environment names are passed through Exchange Online PowerShell's `-ExchangeEnvironmentName`; confirm support against the installed ExchangeOnlineManagement module and tenant cloud before deployment. GCC uses the module's public environment setting; GCC High and DoD use their dedicated settings.
 
 For a long-lived run with explicit connection lifecycle:
@@ -126,7 +128,7 @@ Invoke-HybridRecipientReconciliation -Tenant contoso.onmicrosoft.com -Mode Remed
 
 ## Operating notes
 
-- Set `-DomainController` and `-SearchBase` to constrain optional AD searches.
+- Set `-DomainController` and `-SearchBase` to constrain optional AD searches. They do not limit Exchange recipient discovery; there is currently no per-user subset option for a report.
 - Exclusions are separate for on-premises discovery, Exchange Online discovery, comparison, reporting, remediation, and Exchange recipient creation. Type names are Exchange `RecipientType` or `RecipientTypeDetails` values.
 - `-SeparateScenarioCsv` writes a master CSV and a CSV per scenario. HTML output contains a dashboard and a separate `_Recipients.html` page; keep both files together for the links to work. HTML and CSV filenames are timestamped by default.
 - The recipient details page supports text, scenario, recipient type, reconciliation status, synchronization, and remediation eligibility filters. Filters can be combined; click a column heading to sort. Pagination limits the number of rendered rows, and headings stay visible while scrolling within the table. Scenario links on the dashboard open the filtered details page. JavaScript is needed for filtering, sorting, and pagination; without it all rows remain visible but scenario links do not apply a filter. CSV exports are unaffected.

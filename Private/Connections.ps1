@@ -10,6 +10,39 @@ function Get-HrrExchangeEnvironmentName {
     }
 }
 
+function Get-HrrOnPremisesCommand {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [switch]$Optional
+    )
+
+    $commands = @(Get-Command -Name $Name -All -ErrorAction SilentlyContinue)
+    $onlineModules = @()
+    if (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue) {
+        $connections = @(Get-ConnectionInformation -ErrorAction Stop)
+        if (@($connections | Where-Object { $_.State -eq 'Connected' -and -not $_.ModuleName }).Count) {
+            throw "Cannot distinguish on-premises ${Name}: an Exchange Online connection has no module identity."
+        }
+        $onlineModules = @($connections | ForEach-Object {
+            if ($_.ModuleName) { Split-Path -Path ([string]$_.ModuleName) -Leaf }
+        })
+    } elseif (Get-Command Get-EXORecipient -ErrorAction SilentlyContinue) {
+        throw "Cannot distinguish on-premises $Name from Exchange Online commands without Get-ConnectionInformation."
+    }
+    $onPremises = @($commands | Where-Object {
+        $_.CommandType -ne 'Alias' -and $_.ModuleName -notlike 'tmpEXO_*' -and
+        $onlineModules -notcontains $_.ModuleName
+    })
+    if ($onPremises.Count -gt 1) {
+        throw "Multiple possible on-premises '$Name' commands are available. Remove the ambiguity before running reconciliation."
+    }
+    if ($onPremises.Count -eq 0) {
+        if ($Optional) { return }
+        throw "The on-premises '$Name' command is unavailable. Connect through Exchange Management Shell or provide an on-premises Exchange URI."
+    }
+    return $onPremises[0]
+}
+
 function Connect-HrrExchangeOnline {
     param(
         [Parameter(Mandatory)][object]$Configuration,
@@ -92,7 +125,7 @@ function Connect-HrrOnPremisesExchange {
         [Parameter(Mandatory)][object]$Context
     )
 
-    if (Get-Command Get-Recipient -ErrorAction SilentlyContinue) {
+    if (Get-HrrOnPremisesCommand -Name 'Get-Recipient' -Optional) {
         $Context.OnPremisesConnected = $true
         return
     }
@@ -116,7 +149,7 @@ function Connect-HrrOnPremisesExchange {
         )
         $proxyModule = Import-PSSession -Session $session -CommandName $commands `
             -DisableNameChecking -AllowClobber -ErrorAction Stop
-        if (-not (Get-Command Get-Recipient -ErrorAction SilentlyContinue)) {
+        if (-not (Get-HrrOnPremisesCommand -Name 'Get-Recipient' -Optional)) {
             Remove-Module -ModuleInfo $proxyModule -Force -ErrorAction SilentlyContinue
             throw 'The open Exchange Management Shell session did not expose Get-Recipient.'
         }
@@ -229,10 +262,8 @@ function Get-HrrRecipientInventory {
         )
         $recipients = @(Get-EXORecipient -ResultSize Unlimited -Properties $properties -ErrorAction Stop)
     } else {
-        if (-not (Get-Command Get-Recipient -ErrorAction SilentlyContinue)) {
-            throw 'Get-Recipient is unavailable. Connect through Exchange Management Shell or provide an on-premises Exchange URI.'
-        }
-        $recipients = @(Get-Recipient -ResultSize Unlimited -ErrorAction Stop)
+        $getRecipient = Get-HrrOnPremisesCommand -Name 'Get-Recipient'
+        $recipients = @(& $getRecipient -ResultSize Unlimited -ErrorAction Stop)
     }
 
     foreach ($recipient in $recipients) {
@@ -444,12 +475,12 @@ function Get-HrrDirectoryInventory {
     if ($directoryResult.Available -or $AdOnly) { return $directoryResult }
     Write-Warning "Active Directory LDAP lookup failed: $($directoryResult.Error). Trying the reduced Exchange directory inventory."
 
-    $getUser = Get-Command Get-User -ErrorAction SilentlyContinue
-    $getGroup = Get-Command Get-Group -ErrorAction SilentlyContinue
+    $getUser = Get-HrrOnPremisesCommand -Name 'Get-User' -Optional
+    $getGroup = Get-HrrOnPremisesCommand -Name 'Get-Group' -Optional
     if ($getUser -and $getGroup) {
         try {
-            $users = @(Get-User -ResultSize Unlimited -ErrorAction Stop)
-            $groups = @(Get-Group -ResultSize Unlimited -ErrorAction Stop)
+            $users = @(& $getUser -ResultSize Unlimited -ErrorAction Stop)
+            $groups = @(& $getGroup -ResultSize Unlimited -ErrorAction Stop)
             $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $objects = @($users + $groups | ForEach-Object {
                 $snapshot = ConvertTo-HrrSnapshot -Recipient $_ -Side OnPremises
