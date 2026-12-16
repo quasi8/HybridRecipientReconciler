@@ -16,7 +16,19 @@ function Get-HrrOnPremisesCommand {
         [switch]$Optional
     )
 
-    $commands = @(Get-Command -Name $Name -All -ErrorAction SilentlyContinue)
+    $commands = [System.Collections.Generic.List[System.Management.Automation.CommandInfo]]::new()
+    foreach ($command in @(Get-Command -Name $Name -All -ErrorAction SilentlyContinue)) {
+        if ($command.CommandType -ne 'Alias') { $commands.Add($command) }
+    }
+    foreach ($module in @(Get-Module -All)) {
+        if (-not $module.ExportedCommands.ContainsKey($Name)) { continue }
+        $command = $module.ExportedCommands[$Name]
+        if ($command.CommandType -eq 'Alias') { continue }
+        $alreadyFound = @($commands | Where-Object {
+            [object]::ReferenceEquals($_.Module, $command.Module)
+        }).Count -gt 0
+        if (-not $alreadyFound) { $commands.Add($command) }
+    }
     $onlineModules = @()
     if (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue) {
         $connections = @(Get-ConnectionInformation -ErrorAction Stop)
@@ -30,7 +42,7 @@ function Get-HrrOnPremisesCommand {
         throw "Cannot distinguish on-premises $Name from Exchange Online commands without Get-ConnectionInformation."
     }
     $onPremises = @($commands | Where-Object {
-        $_.CommandType -ne 'Alias' -and $_.ModuleName -notlike 'tmpEXO_*' -and
+        $_.ModuleName -notlike 'tmpEXO_*' -and
         $onlineModules -notcontains $_.ModuleName
     })
     if ($onPremises.Count -gt 1) {

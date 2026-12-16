@@ -196,6 +196,7 @@ function Invoke-HybridRecipientReconciliation {
             $onPrem = @(Get-HrrRecipientInventory -Side OnPremises -ExcludedTypes $ExcludeOnPremisesDiscoveryType)
         } catch {
             $onPremError = $_.Exception.Message
+            Write-Warning "On-premises Exchange recipient discovery failed: $onPremError The report is incomplete and remediation will be skipped."
         }
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status ("On-premises discovery complete: {0} recipients." -f $onPrem.Count) -PercentComplete 35

@@ -1146,9 +1146,11 @@ Set-Content -LiteralPath '$notificationMarker' -Value `$ExecutionSummary.Status
                 'Missing on-premises connectivity must explain that inventory will be incomplete'
             $partialRun = Invoke-HybridRecipientReconciliation -Context $partialContext -Mode Report `
                 -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'partial-inventory') `
-                -IncludeTimestamp:$false -LogPath ''
+                -IncludeTimestamp:$false -LogPath '' -WarningVariable partialWarnings -WarningAction SilentlyContinue
             Assert-Equal $partialRun.RetrievalErrorCount 1 `
                 'Unavailable on-premises recipient cmdlets must be surfaced as a partial-inventory error'
+            Assert-Equal (@($partialWarnings | Where-Object { "$_" -like '*On-premises Exchange recipient discovery failed*' }).Count -gt 0) $true `
+                'An on-premises retrieval failure must warn immediately that the report is incomplete'
             Assert-Equal (Test-Path -LiteralPath (Join-Path $integrationOutput 'partial-inventory/HybridRecipientReconciliation.csv')) $true `
                 'An on-premises retrieval error must not prevent the Exchange Online report from being generated'
             $script:HrrMockOnline = @($onlineForProvisioning.Raw)
@@ -1170,6 +1172,58 @@ Set-Content -LiteralPath '$notificationMarker' -Value `$ExecutionSummary.Status
             Remove-Item -LiteralPath $integrationOutput -Recurse -Force
         }
     }
+}
+
+$globalOnPremModule = New-Module -Name 'HrrGlobalOnPremises' -ScriptBlock {
+    function Get-Recipient {
+        [CmdletBinding()]
+        param([string]$ResultSize)
+        [pscustomobject]@{
+            DistinguishedName = 'CN=Local,DC=example,DC=com'
+            Alias = 'local'
+            RecipientTypeDetails = 'RemoteUserMailbox'
+        }
+    }
+    Export-ModuleMember -Function Get-Recipient
+}
+$globalCloudModule = New-Module -Name 'tmpEXO_HrrGlobal' -ScriptBlock {
+    function Get-Recipient {
+        [CmdletBinding()]
+        param([string]$ResultSize)
+        throw 'The cloud recipient command must not be used for on-premises inventory.'
+    }
+    Export-ModuleMember -Function Get-Recipient
+}
+$globalOtherModule = New-Module -Name 'HrrGlobalOtherOnPremises' -ScriptBlock {
+    function Get-Recipient {
+        [CmdletBinding()]
+        param([string]$ResultSize)
+    }
+    Export-ModuleMember -Function Get-Recipient
+}
+try {
+    Import-Module $globalOnPremModule
+    Import-Module $globalCloudModule
+    & $module {
+        $visibleCommands = @(Get-Command Get-Recipient -All)
+        Assert-Equal ($visibleCommands | Where-Object ModuleName -eq 'HrrGlobalOnPremises').Count 0 `
+            'The fixture must reproduce the command hidden from module scope'
+        $inventory = @(Get-HrrRecipientInventory -Side OnPremises)
+        Assert-Equal $inventory.Count 1 'The hidden on-premises command must provide the inventory'
+        Assert-Equal $inventory[0].Alias 'local' 'The on-premises inventory must not come from Exchange Online'
+        $connection = [pscustomobject]@{ OnPremisesConnected = $false }
+        Connect-HrrOnPremisesExchange -Configuration ([pscustomobject]@{ OnPremisesExchangeUri = $null }) -Context $connection
+        Assert-Equal $connection.OnPremisesConnected $true 'A hidden shell command must be usable without an endpoint URI'
+    }
+    Import-Module $globalOtherModule
+    & $module {
+        $ambiguity = $null
+        try { Get-HrrRecipientInventory -Side OnPremises | Out-Null } catch { $ambiguity = $_.Exception.Message }
+        Assert-Equal ($ambiguity -like '*Multiple possible on-premises*') $true `
+            'Multiple hidden on-premises exports must fail closed'
+    }
+} finally {
+    Remove-Module -ModuleInfo $globalOtherModule, $globalCloudModule, $globalOnPremModule -Force -ErrorAction SilentlyContinue
 }
 
 $reportGuardFailed = $false

@@ -53,6 +53,7 @@ The certificate is resolved from the executing account's certificate store by Ex
 `Connect-HybridRecipientEnvironment` supports certificate, managed identity, interactive, and device-code authentication. The module reuses an existing connected Exchange Online session and existing Exchange Management Shell cmdlets. It creates a remote session only when `-OnPremisesExchangeUri` is supplied and removes only sessions it created.
 
 On-premises Exchange commands are selected separately from Exchange Online commands, regardless of import order. If the on-premises command is unavailable or multiple possible commands are present, inventory or remediation fails safely instead of selecting an ambiguous command. Remove conflicting sessions or modules and retry.
+An on-premises discovery failure is also shown as a warning and in the `InsufficientPermissionsOrRetrievalError` report scenario; the report is incomplete and remediation is skipped.
 
 Cloud choices are `Commercial`, `GCC`, `GCCHigh`, and `DoD`. Environment names are passed through Exchange Online PowerShell's `-ExchangeEnvironmentName`; confirm support against the installed ExchangeOnlineManagement module and tenant cloud before deployment. GCC uses the module's public environment setting; GCC High and DoD use their dedicated settings.
 
