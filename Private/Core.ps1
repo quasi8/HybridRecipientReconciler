@@ -154,6 +154,19 @@ function ConvertTo-HrrSnapshot {
     $isDirSynced = ConvertTo-HrrBoolean (Get-HrrProperty $Recipient @('IsDirSynced'))
     $guid = ConvertTo-HrrGuid (Get-HrrProperty $Recipient @('ExchangeGuid'))
     $dn = Get-HrrProperty $Recipient @('DistinguishedName', 'Distinguishedname')
+    $identity = if ($Side -eq 'ExchangeOnline') {
+        Get-HrrProperty $Recipient @('ExternalDirectoryObjectId', 'Guid', 'Identity', 'DistinguishedName')
+    } elseif ($dn) {
+        [string]$dn
+    } else {
+        foreach ($name in @('ExternalDirectoryObjectId', 'Guid', 'Identity', 'DistinguishedName')) {
+            $value = Get-HrrProperty $Recipient @($name)
+            if (-not [string]::IsNullOrWhiteSpace([string]$value)) {
+                [string]$value
+                break
+            }
+        }
+    }
     $externalEmail = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('ExternalEmailAddress', 'ExternalEmailAddressValue')) -Smtp
     $onlineRoutingAddress = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('RemoteRoutingAddress')) -Smtp
     if ($Side -eq 'ExchangeOnline' -and -not $onlineRoutingAddress) {
@@ -172,7 +185,7 @@ function ConvertTo-HrrSnapshot {
 
     [pscustomobject]@{
         Side                       = $Side
-        Identity                   = [string](Get-HrrProperty $Recipient @('ExternalDirectoryObjectId', 'Guid', 'Identity', 'DistinguishedName'))
+        Identity                   = [string]$identity
         DisplayName                = [string](Get-HrrProperty $Recipient @('DisplayName', 'Name'))
         Alias                      = ConvertTo-HrrNormalizedString (Get-HrrProperty $Recipient @('Alias', 'mailNickname', 'SamAccountName'))
         PrimarySmtpAddress         = ConvertTo-HrrNormalizedString $smtpValue -Smtp
@@ -382,6 +395,14 @@ function Get-HrrCorrelations {
 
         if ($candidates.Count -eq 1) {
             $keyId = [string]$candidates[0].Identity
+            if ([string]::IsNullOrWhiteSpace($keyId)) {
+                $results.Add([pscustomobject]@{
+                    Online = $cloud; OnPrem = $null; MatchMethod = $matchMethod
+                    MatchConfidence = 'Ambiguous'; IdentityConflict = 'MissingOnPremisesIdentity'
+                    Scenario = @('DuplicateOrAmbiguousMatch', 'ManualInvestigationRequired')
+                })
+                continue
+            }
             if ($claimedOnPrem.ContainsKey($keyId)) {
                 $prior = $claimedOnPrem[$keyId]
                 if ($prior) {

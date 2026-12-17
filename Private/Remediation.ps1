@@ -96,6 +96,96 @@ function Get-HrrProvisioningHandler {
     }
 }
 
+function New-HrrOnPremRecipientIndex {
+    param([AllowEmptyCollection()][Parameter(Mandatory)][object[]]$Recipients)
+
+    $index = @{
+        PrimarySmtpAddress = @{}
+        Alias = @{}
+        UserPrincipalName = @{}
+        DistinguishedName = @{}
+        EmailAddresses = @{}
+        RemoteRoutingAddress = @{}
+        ExchangeGuid = @{}
+        NullPrimarySmtpCount = 0
+    }
+    foreach ($recipient in $Recipients) {
+        foreach ($name in @('PrimarySmtpAddress', 'Alias', 'UserPrincipalName', 'DistinguishedName', 'RemoteRoutingAddress', 'ExchangeGuid')) {
+            $value = $recipient.$name
+            if ($name -eq 'PrimarySmtpAddress' -and $null -eq $value) {
+                $index.NullPrimarySmtpCount++
+            } elseif ($null -ne $value -and ($value -ne '' -or $name -eq 'PrimarySmtpAddress')) {
+                $key = [string]$value
+                if (-not $index[$name].ContainsKey($key)) {
+                    $index[$name][$key] = [System.Collections.Generic.List[object]]::new()
+                }
+                $index[$name][$key].Add($recipient)
+            }
+        }
+        foreach ($address in $recipient.EmailAddresses) {
+            $value = ConvertTo-HrrNormalizedString $address -Smtp
+            if ($value) { Add-HrrCorrelationIndexEntry -Index $index.EmailAddresses -Key $value -Value $recipient }
+        }
+    }
+    return $index
+}
+
+function Test-HrrOnPremRecipientConflict {
+    param(
+        [Parameter(Mandatory)][hashtable]$Index,
+        [Parameter(Mandatory)][object]$Online,
+        [AllowNull()][string]$AdIdentity
+    )
+
+    if ($null -eq $Online.PrimarySmtpAddress) {
+        if ($Index.NullPrimarySmtpCount -gt 0) { return $true }
+    } elseif ($Index.PrimarySmtpAddress.ContainsKey([string]$Online.PrimarySmtpAddress)) {
+        return $true
+    }
+    foreach ($name in @('Alias', 'UserPrincipalName')) {
+        if ($Online.$name -and $Index[$name].ContainsKey([string]$Online.$name)) { return $true }
+    }
+    if ($AdIdentity -and $Index.DistinguishedName.ContainsKey($AdIdentity)) { return $true }
+    foreach ($address in $Online.EmailAddresses) {
+        $value = ConvertTo-HrrNormalizedString $address -Smtp
+        if ($value -and $Index.EmailAddresses.ContainsKey($value)) { return $true }
+    }
+    return $false
+}
+
+function Test-HrrOnPremOtherRecipient {
+    param(
+        [Parameter(Mandatory)][hashtable]$Index,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Value,
+        [AllowNull()][object]$DistinguishedName
+    )
+
+    if ($Index[$Name].ContainsKey($Value)) {
+        foreach ($recipient in $Index[$Name][$Value]) {
+            if ($recipient.DistinguishedName -ne $DistinguishedName) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-HrrAssessmentCommand {
+    param([Parameter(Mandatory)][string]$Name, [AllowNull()][hashtable]$Cache)
+
+    if ($null -eq $Cache) {
+        return Get-HrrOnPremisesCommand -Name $Name -Optional
+    }
+    if (-not $Cache.ContainsKey($Name)) {
+        try {
+            $Cache[$Name] = @{ Command = Get-HrrOnPremisesCommand -Name $Name -Optional; Error = $null }
+        } catch {
+            $Cache[$Name] = @{ Command = $null; Error = $_.Exception.Message }
+        }
+    }
+    if ($Cache[$Name].Error) { throw $Cache[$Name].Error }
+    return $Cache[$Name].Command
+}
+
 function Get-HrrProvisioningAssessment {
     param(
         [Parameter(Mandatory)][object]$Record,
@@ -104,7 +194,9 @@ function Get-HrrProvisioningAssessment {
         [Parameter(Mandatory)][object[]]$OnPremRecipients,
         [AllowNull()][string]$RemoteRoutingDomain,
         [string[]]$ExcludedTypes = @(),
-        [hashtable]$DirectoryIndex
+        [hashtable]$DirectoryIndex,
+        [hashtable]$OnPremIndex,
+        [hashtable]$CommandCache
     )
 
     $record.AdProvisioningStatus = $null
@@ -186,6 +278,7 @@ function Get-HrrProvisioningAssessment {
         return
     }
 
+    if (-not $OnPremIndex) { $OnPremIndex = New-HrrOnPremRecipientIndex -Recipients $OnPremRecipients }
     $checks = [System.Collections.Generic.List[string]]::new()
     if ($Record.IdentityConflict) {
         $checks.Add("Recipient correlation is blocked by conflicting $($Record.IdentityConflict) values.")
@@ -232,9 +325,7 @@ function Get-HrrProvisioningAssessment {
         }
         if ($RemoteRoutingDomain -and $Record.Online.Alias) {
             $expectedRoutingAddress = "$($Record.Online.Alias)@$RemoteRoutingDomain".ToLowerInvariant()
-            if (@($OnPremRecipients | Where-Object {
-                $_.RemoteRoutingAddress -eq $expectedRoutingAddress
-            }).Count -gt 0) {
+            if ($OnPremIndex.RemoteRoutingAddress.ContainsKey($expectedRoutingAddress)) {
                 $checks.Add('Another on-premises recipient already uses the proposed remote routing address.')
             }
         }
@@ -265,28 +356,15 @@ function Get-HrrProvisioningAssessment {
         $checks.Add('ExternalEmailAddress is required to enable an existing AD contact as a mail contact.')
     }
 
-    $onlineAddresses = @($Record.Online.EmailAddresses | ForEach-Object {
-        ConvertTo-HrrNormalizedString $_ -Smtp
-    } | Where-Object { $_ })
-    $existingRecipientConflicts = @($OnPremRecipients | Where-Object {
-        $_.PrimarySmtpAddress -eq $Record.Online.PrimarySmtpAddress -or
-        ($Record.Online.Alias -and $_.Alias -eq $Record.Online.Alias) -or
-        ($Record.Online.UserPrincipalName -and $_.UserPrincipalName -eq $Record.Online.UserPrincipalName) -or
-        (@($_.EmailAddresses | ForEach-Object { ConvertTo-HrrNormalizedString $_ -Smtp } |
-            Where-Object { $onlineAddresses -contains $_ }).Count -gt 0) -or
-        ($_.DistinguishedName -and $_.DistinguishedName -eq $record.AdObjectIdentity)
-    })
-    if ($existingRecipientConflicts.Count -gt 0) {
+    if (Test-HrrOnPremRecipientConflict -Index $OnPremIndex -Online $Record.Online -AdIdentity $record.AdObjectIdentity) {
         $checks.Add('An on-premises Exchange recipient already conflicts with this SMTP address, alias, or UPN.')
     }
-    if ($Record.Online.ExchangeGuid -and @($OnPremRecipients | Where-Object {
-        $_.ExchangeGuid -eq $Record.Online.ExchangeGuid
-    }).Count -gt 0) {
+    if ($Record.Online.ExchangeGuid -and $OnPremIndex.ExchangeGuid.ContainsKey([string]$Record.Online.ExchangeGuid)) {
         $checks.Add('An on-premises Exchange recipient already uses this Exchange GUID.')
     }
 
     try {
-        $enableCommand = Get-HrrOnPremisesCommand -Name $handler.Cmdlet -Optional
+        $enableCommand = Get-HrrAssessmentCommand -Name $handler.Cmdlet -Cache $CommandCache
     } catch {
         $enableCommand = $null
         $checks.Add($_.Exception.Message)
@@ -323,7 +401,7 @@ function Get-HrrProvisioningAssessment {
             }
         }
         try {
-            $setter = Get-HrrOnPremisesCommand -Name $setterName -Optional
+            $setter = Get-HrrAssessmentCommand -Name $setterName -Cache $CommandCache
         } catch {
             $setter = $null
             $checks.Add($_.Exception.Message)
@@ -730,7 +808,17 @@ function ConvertTo-HrrDetailTable {
             [void]$table.Append('<tr>')
             foreach ($column in $columns) {
                 $value = [System.Net.WebUtility]::HtmlEncode([string]$row.$column)
-                [void]$table.Append("<td>$value</td>")
+                if ($value -and $column -in @('OnPremProxyAddresses', 'OnlineProxyAddresses', 'ProxyAddressDifferences')) {
+                    $label = if ($column -eq 'ProxyAddressDifferences') { 'Show differences' } else { 'Show addresses' }
+                    $regionLabel = switch ($column) {
+                        'OnPremProxyAddresses' { 'On-premises proxy addresses' }
+                        'OnlineProxyAddresses' { 'Exchange Online proxy addresses' }
+                        'ProxyAddressDifferences' { 'Proxy address differences' }
+                    }
+                    [void]$table.Append("<td class='proxy-cell'><details><summary>$label</summary><div class='proxy-values' role='region' aria-label='$regionLabel' tabindex='0'>$value</div></details></td>")
+                } else {
+                    [void]$table.Append("<td>$value</td>")
+                }
             }
             [void]$table.Append('</tr>')
         }
@@ -908,7 +996,7 @@ function Export-HrrReports {
 <button id="detail-clear" type="button">Clear filters</button>
 <span id="detail-count" role="status" aria-live="polite"></span>
 </div>
-<p class="table-hint">Scroll within the table to keep column headings visible. Select a heading to sort.</p>
+<p class="table-hint">Scroll within the table to keep column headings visible. Select a heading to sort; expand proxy cells to see the full values.</p>
 <div id="detail-table-wrap" class="table-wrap detail-table-wrap" role="region" aria-label="All recipient details" tabindex="0" hidden>$detailTable</div>
 <div id="detail-pagination" class="detail-controls" hidden>
 <button id="detail-prev" type="button">Previous</button><span id="detail-page"></span><button id="detail-next" type="button">Next</button>
@@ -935,6 +1023,11 @@ function Export-HrrReports {
   var headers = Array.prototype.slice.call(table.tHead.rows[0].cells);
   var columns = headers.map(function (header) { return header.querySelector('span').textContent.trim(); });
   var scenarioColumn = columns.indexOf('DiscrepancyType');
+  var proxyLabels = {
+    OnPremProxyAddresses: 'On-premises proxy addresses',
+    OnlineProxyAddresses: 'Exchange Online proxy addresses',
+    ProxyAddressDifferences: 'Proxy address differences'
+  };
   var body = table.tBodies[0];
   var rows = JSON.parse(document.getElementById('recipient-data').textContent).map(function (values, index) {
     return { values: values, searchValues: values.map(function (value) { return value.toLowerCase(); }), index: index };
@@ -959,9 +1052,25 @@ function Export-HrrReports {
     var fragment = document.createDocumentFragment();
     filtered.slice(start, start + size).forEach(function (row) {
       var tr = document.createElement('tr');
-      row.values.forEach(function (value) {
+      row.values.forEach(function (value, index) {
         var cell = document.createElement('td');
-        cell.textContent = value;
+        if (value && Object.prototype.hasOwnProperty.call(proxyLabels, columns[index])) {
+          cell.className = 'proxy-cell';
+          var details = document.createElement('details');
+          var summary = document.createElement('summary');
+          var content = document.createElement('div');
+          summary.textContent = columns[index] === 'ProxyAddressDifferences' ? 'Show differences' : 'Show addresses';
+          content.className = 'proxy-values';
+          content.setAttribute('role', 'region');
+          content.setAttribute('aria-label', proxyLabels[columns[index]]);
+          content.tabIndex = 0;
+          content.textContent = value;
+          details.appendChild(summary);
+          details.appendChild(content);
+          cell.appendChild(details);
+        } else {
+          cell.textContent = value;
+        }
         tr.appendChild(cell);
       });
       fragment.appendChild(tr);
@@ -1102,6 +1211,9 @@ table { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: 
 .report-grid th:last-child, .report-grid td:last-child { width: 4.5rem; text-align: right; }
 th { position: static; background: var(--surface2); color: var(--text); text-align: left; white-space: nowrap; border-bottom: 2px solid var(--border); }
 th, td { padding: 9px 11px; vertical-align: top; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+td.proxy-cell { width: 14rem; min-width: 14rem; max-width: 14rem; }
+.proxy-cell summary { cursor: pointer; color: var(--cyan); }
+.proxy-values { max-height: 10rem; overflow: auto; margin-top: 6px; overflow-wrap: anywhere; }
 tr:hover td { background: rgba(59,130,246,.08); }
 .scenario { margin: 18px 0; }
 .scenario .section-title { overflow-wrap: anywhere; }
@@ -1116,7 +1228,7 @@ th[aria-sort="descending"] .sort-button::after { content: ' \2193'; }
 .alert { padding: 14px 16px; color: var(--muted); background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--cyan); border-radius: 6px; }
 footer { margin-top: 28px; padding: 16px 0; color: var(--muted); border-top: 1px solid var(--border); font-size: .82rem; }
 @media (max-width: 680px) { .header { position: static; padding: 16px; } .nav { top: 0; padding: 0 8px; } .container { padding: 16px 10px; } }
-@media print { body { background: #fff; color: #111; } .header, .nav { position: static; background: #f2f5f9; color: #111; } .nav { display: none; } .card { break-inside: avoid; background: #fff; border-color: #bbb; } .card .label, .card .sub, .count, footer { color: #444; } table { min-width: 0; font-size: 8pt; } th { position: static; background: #e8eef5; color: #111; } th, td { border-color: #bbb; } .scenario { break-inside: avoid; } }
+@media print { body { background: #fff; color: #111; } .header, .nav { position: static; background: #f2f5f9; color: #111; } .nav { display: none; } .card { break-inside: avoid; background: #fff; border-color: #bbb; } .card .label, .card .sub, .count, footer { color: #444; } table { min-width: 0; font-size: 8pt; } th { position: static; background: #e8eef5; color: #111; } th, td { border-color: #bbb; } .proxy-values { max-height: none; overflow: visible; } .scenario { break-inside: avoid; } }
 '@
         $executionIdHtml = [System.Net.WebUtility]::HtmlEncode([string]$Metadata.ExecutionId)
         $modeHtml = [System.Net.WebUtility]::HtmlEncode([string]$Metadata.Mode)

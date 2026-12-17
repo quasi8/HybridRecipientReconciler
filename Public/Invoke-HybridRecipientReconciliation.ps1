@@ -307,6 +307,8 @@ function Invoke-HybridRecipientReconciliation {
             $records.Add((New-HrrOutputRecord -Scenarios @('InsufficientPermissionsOrRetrievalError') -ErrorMessage "Exchange Online: $onlineError"))
         }
 
+        $comparisonEnded = $stageTimer.Elapsed.TotalSeconds
+        $stageTimings.Comparison = [Math]::Round($comparisonEnded, 3)
         $onlineOnly = @($records | Where-Object { $_.Online -and -not $_.OnPrem })
         if ($onlineOnly.Count -gt 0 -and -not $directoryInventoryLoadedForCorrelation) {
             Write-Progress -Id $progressId -Activity $progressActivity `
@@ -326,6 +328,12 @@ function Invoke-HybridRecipientReconciliation {
         $directoryIndex = if ($onlineOnly.Count -gt 0 -and $directory.Available -and -not ($onPremError -or $onlineError)) {
             New-HrrAdObjectIndex -DirectoryObjects @($directory.Objects)
         } else { $null }
+        $onPremIndex = if (($directoryIndex -or $effectiveRouting -or $effectiveGuid) -and -not ($onPremError -or $onlineError)) {
+            New-HrrOnPremRecipientIndex -Recipients $onPrem
+        } else { $null }
+        $assessmentCommandCache = @{}
+        $assessmentStarted = $stageTimer.Elapsed.TotalSeconds
+        $stageTimings.AssessmentPreparation = [Math]::Round($assessmentStarted - $comparisonEnded, 3)
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status 'Planning and validating requested remediation...' -PercentComplete 84
         $assessmentIndex = 0
@@ -360,7 +368,8 @@ function Invoke-HybridRecipientReconciliation {
                 }
                 Get-HrrProvisioningAssessment -Record $record -DirectoryInventory $directory `
                     -OnPremRecipients $onPrem -RemoteRoutingDomain $routing.Domain `
-                    -ExcludedTypes @($ExcludeRemediationType + $ExcludeObjectCreationType) -DirectoryIndex $directoryIndex
+                    -ExcludedTypes @($ExcludeRemediationType + $ExcludeObjectCreationType) `
+                    -DirectoryIndex $directoryIndex -OnPremIndex $onPremIndex -CommandCache $assessmentCommandCache
                 if ((Test-HrrTypeExcluded $record.Online $ExcludeObjectCreationType) -or
                     (Test-HrrTypeExcluded $record.Online $ExcludeRemediationType)) {
                     $record.RemediationEligible = $false
@@ -409,11 +418,8 @@ function Invoke-HybridRecipientReconciliation {
                         $record.RemediationStatus = 'SkippedUnsupportedOnPremRecipient'
                         $record.ErrorMessage = 'Remote routing repair requires a remote mailbox recipient; no other recipient type is modified.'
                     } else {
-                        $routeConflicts = @($onPrem | Where-Object {
-                            $_.RemoteRoutingAddress -eq $expected -and
-                            $_.DistinguishedName -ne $record.OnPrem.DistinguishedName
-                        })
-                        if ($routeConflicts.Count -gt 0) {
+                        if (Test-HrrOnPremOtherRecipient -Index $onPremIndex -Name 'RemoteRoutingAddress' `
+                            -Value $expected -DistinguishedName $record.OnPrem.DistinguishedName) {
                             $record.RemediationStatus = 'SkippedConflictingRoutingAddress'
                             $record.ErrorMessage = 'Another on-premises recipient already uses the proposed remote routing address.'
                         } else {
@@ -439,11 +445,8 @@ function Invoke-HybridRecipientReconciliation {
                 } elseif ($onlineGuid -and $onlineGuid -notlike 'INVALID:*') {
                     if ($RemediationAuthority -eq 'ExchangeOnline') {
                         if ($record.Online.IsDirSynced -eq $false) {
-                            $guidConflicts = @($onPrem | Where-Object {
-                                $_.ExchangeGuid -eq $onlineGuid -and
-                                $_.DistinguishedName -ne $record.OnPrem.DistinguishedName
-                            })
-                            if ($guidConflicts.Count -gt 0) {
+                            if (Test-HrrOnPremOtherRecipient -Index $onPremIndex -Name 'ExchangeGuid' `
+                                -Value $onlineGuid -DistinguishedName $record.OnPrem.DistinguishedName) {
                                 $record.RemediationStatus = 'SkippedConflictingExchangeGuid'
                                 $record.ErrorMessage = 'Another on-premises recipient already uses the selected Exchange Online GUID.'
                             } else {
@@ -470,6 +473,8 @@ function Invoke-HybridRecipientReconciliation {
             }
         }
 
+        $stageTimings.Assessment = [Math]::Round($stageTimer.Elapsed.TotalSeconds - $assessmentStarted, 3)
+        $actionStarted = $stageTimer.Elapsed.TotalSeconds
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status ("Evaluating recipients {0} of {1}..." -f $assessmentIndex, $records.Count) -PercentComplete 88
         Write-Progress -Id $progressId -Activity $progressActivity `
@@ -530,6 +535,7 @@ function Invoke-HybridRecipientReconciliation {
             }
         }
 
+        $stageTimings.ActionExecution = [Math]::Round($stageTimer.Elapsed.TotalSeconds - $actionStarted, 3)
         $stageTimings.ComparisonAndAssessment = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
         $stageTimer.Restart()
         $metadata.Compared = $records.Count

@@ -223,6 +223,55 @@ function Assert-Equal {
         'AD lookup must include the on-premises distinguished name'
     Remove-Item Function:\Get-ADObject -ErrorAction Stop
 
+    $distinctLocals = @(1..2 | ForEach-Object {
+        ConvertTo-HrrSnapshot -Side OnPremises -Recipient ([pscustomobject]@{
+            ExternalDirectoryObjectId = $null
+            DistinguishedName = "CN=User$_,DC=example,DC=com"
+            Alias = "user$_"
+            PrimarySmtpAddress = "user$_@example.com"
+            RecipientTypeDetails = 'RemoteUserMailbox'
+        })
+    })
+    $distinctClouds = @(1..2 | ForEach-Object {
+        ConvertTo-HrrSnapshot -Side ExchangeOnline -Recipient ([pscustomobject]@{
+            ExternalDirectoryObjectId = "cloud$_"
+            Alias = "user$_"
+            PrimarySmtpAddress = "user$_@example.com"
+            RecipientTypeDetails = 'UserMailbox'
+        })
+    })
+    $distinctAd = @(1..2 | ForEach-Object {
+        ConvertTo-HrrSnapshot -Side OnPremises -Recipient ([pscustomobject]@{
+            DistinguishedName = "CN=User$_,DC=example,DC=com"
+            'msDS-ExternalDirectoryObjectId' = "cloud$_"
+        })
+    })
+    $distinctResults = @(Get-HrrCorrelations -OnPrem $distinctLocals -Online $distinctClouds -DirectoryObjects $distinctAd)
+    Assert-Equal $distinctResults.Count 2 'Distinct on-premises DNs must not be collapsed into one identity'
+    Assert-Equal (@($distinctResults | Where-Object { $_.MatchMethod -eq 'ADExternalDirectoryObjectId' -and $_.MatchConfidence -eq 'High' }).Count) 2 `
+        'Distinct AD ID matches must not become false many-to-one conflicts'
+    $distinctRows = @($distinctResults | ForEach-Object { Get-HrrReportRow (Compare-HrrPair $_) })
+    Assert-Equal (@($distinctRows | Where-Object { $_.DiscrepancyType -like '*OnlyInExchangeOnline*' }).Count) 0 `
+        'The report must not label distinct AD-correlated recipients as cloud-only'
+    Assert-Equal (@($distinctRows | Where-Object { $_.DiscrepancyType -like '*ExchangeGuidMissingOnPremises*' }).Count) 2 `
+        'Missing Exchange GUIDs must remain discrepancies after identity correlation'
+    $fallbackIdentity = ConvertTo-HrrSnapshot -Side OnPremises -Recipient ([pscustomobject]@{
+        ExternalDirectoryObjectId = $null
+        Guid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    })
+    Assert-Equal $fallbackIdentity.Identity 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' `
+        'A blank earlier property must not hide a usable on-premises identity'
+    $unknownIdentity = ConvertTo-HrrSnapshot -Side OnPremises -Recipient ([pscustomobject]@{
+        ExternalDirectoryObjectId = $null
+        PrimarySmtpAddress = 'user1@example.com'
+        RecipientTypeDetails = 'RemoteUserMailbox'
+    })
+    $unknownResults = @(Get-HrrCorrelations -OnPrem @($unknownIdentity) -Online @($distinctClouds[0]))
+    Assert-Equal $unknownResults[0].IdentityConflict 'MissingOnPremisesIdentity' `
+        'An on-premises recipient without a stable identity must not be confidently correlated'
+    Assert-Equal $unknownResults[0].MatchConfidence 'Ambiguous' `
+        'Missing on-premises identity must block automatic matching'
+
     $duplicate = New-TestRecipient OnPremises 'same-id' 'alex@example.com' 'alex' '11111111-1111-1111-1111-111111111111' 'RemoteUserMailbox'
     $result = @(Get-HrrCorrelations -OnPrem @($local, $duplicate) -Online @($cloud))
     Assert-Equal $result[0].MatchConfidence 'Ambiguous' 'Duplicate strong identifiers must be ambiguous'
@@ -265,6 +314,7 @@ function Assert-Equal {
     Assert-Equal $result[0].MatchConfidence 'None' 'Display name alone must never correlate'
 
     $localGroup = New-TestRecipient OnPremises '' 'group@example.com' 'group' '' 'MailUniversalDistributionGroup'
+    $localGroup.Identity = 'test-group'
     $onlineGroup = New-TestRecipient ExchangeOnline 'group-id' 'group@example.com' 'group' '' 'MailUniversalDistributionGroup'
     $groupRecord = Compare-HrrPair @(Get-HrrCorrelations -OnPrem @($localGroup) -Online @($onlineGroup))[0]
     Assert-Equal $groupRecord.ReconciliationStatus 'Match' `
@@ -337,6 +387,70 @@ function Assert-Equal {
         'Suitable existing AD user should be eligible for recipient enablement'
     Assert-Equal $record.AdObjectStatus 'ExistingADAccountWithoutExchangeRecipient' `
         'Existing AD object classification must be reported separately'
+
+    $conflictCases = @(
+        @{ Field = 'PrimarySmtpAddress'; Value = 'ALEX@EXAMPLE.COM' }
+        @{ Field = 'Alias'; Value = 'ALEX' }
+        @{ Field = 'UserPrincipalName'; Value = 'ALEX@EXAMPLE.COM' }
+        @{ Field = 'DistinguishedName'; Value = 'cn=alex,ou=users,dc=example,dc=com' }
+        @{ Field = 'EmailAddresses'; Value = @('smtp:ALEX@example.com') }
+    )
+    foreach ($case in $conflictCases) {
+        $localConflict = ConvertTo-HrrSnapshot -Side OnPremises -Recipient ([pscustomobject]@{
+            PrimarySmtpAddress = 'other@example.com'; Alias = 'other'; UserPrincipalName = 'other@example.com'
+            DistinguishedName = 'CN=Other,DC=example,DC=com'; EmailAddresses = @('SMTP:other@example.com')
+        })
+        $localConflict.($case.Field) = $case.Value
+        $conflictIndex = New-HrrOnPremRecipientIndex -Recipients @($localConflict)
+        Assert-Equal (Test-HrrOnPremRecipientConflict -Index $conflictIndex -Online $onlineForProvisioning `
+            -AdIdentity $adUser.DistinguishedName) $true "Indexed $($case.Field) conflicts must block provisioning"
+    }
+    $noConflict = ConvertTo-HrrSnapshot -Side OnPremises -Recipient ([pscustomobject]@{
+        PrimarySmtpAddress = 'other@example.com'; Alias = 'other'; UserPrincipalName = 'other@example.com'
+        DistinguishedName = 'CN=Other,DC=example,DC=com'; EmailAddresses = @('SMTP:other@example.com')
+    })
+    $noConflictIndex = New-HrrOnPremRecipientIndex -Recipients @($noConflict)
+    Assert-Equal (Test-HrrOnPremRecipientConflict -Index $noConflictIndex -Online $onlineForProvisioning `
+        -AdIdentity $adUser.DistinguishedName) $false 'Unrelated recipients must not conflict'
+    $noConflict.PrimarySmtpAddress = $null
+    $noConflictIndex = New-HrrOnPremRecipientIndex -Recipients @($noConflict)
+    $noSmtpOnline = $onlineForProvisioning | Select-Object *
+    $noSmtpOnline.PrimarySmtpAddress = $null
+    Assert-Equal (Test-HrrOnPremRecipientConflict -Index $noConflictIndex -Online $noSmtpOnline `
+        -AdIdentity $adUser.DistinguishedName) $true 'Missing primary SMTP comparisons must retain existing behavior'
+
+    $noConflict.RemoteRoutingAddress = 'alex@tenant.mail.onmicrosoft.com'
+    $noConflict.ExchangeGuid = $onlineForProvisioning.ExchangeGuid
+    $conflictIndex = New-HrrOnPremRecipientIndex -Recipients @($noConflict)
+    $conflictingRecipientRecord = Compare-HrrPair ([pscustomobject]@{
+        OnPrem = $null; Online = $onlineForProvisioning; MatchMethod = $null
+        MatchConfidence = 'None'; IdentityConflict = $null; Scenario = @('OnlyInExchangeOnline')
+    })
+    Get-HrrProvisioningAssessment -Record $conflictingRecipientRecord -DirectoryInventory $inventory `
+        -OnPremRecipients @($noConflict) -OnPremIndex $conflictIndex -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com'
+    Assert-Equal $conflictingRecipientRecord.RemediationEligible $false 'Indexed routing and GUID conflicts must block provisioning'
+    Assert-Equal ($conflictingRecipientRecord.RemediationChecks -contains 'Another on-premises recipient already uses the proposed remote routing address.') $true `
+        'Indexed provisioning checks must retain routing conflicts'
+    Assert-Equal ($conflictingRecipientRecord.RemediationChecks -contains 'An on-premises Exchange recipient already uses this Exchange GUID.') $true `
+        'Indexed provisioning checks must retain GUID conflicts'
+    Assert-Equal (Test-HrrOnPremOtherRecipient -Index $conflictIndex -Name 'ExchangeGuid' `
+        -Value $onlineForProvisioning.ExchangeGuid -DistinguishedName $noConflict.DistinguishedName) $false `
+        'A recipient must not conflict with itself during repair'
+    Assert-Equal (Test-HrrOnPremOtherRecipient -Index $conflictIndex -Name 'ExchangeGuid' `
+        -Value $onlineForProvisioning.ExchangeGuid -DistinguishedName 'CN=Different,DC=example,DC=com') $true `
+        'A different recipient with the same GUID must block repair'
+    Assert-Equal (Test-HrrOnPremOtherRecipient -Index $conflictIndex -Name 'RemoteRoutingAddress' `
+        -Value 'alex@tenant.mail.onmicrosoft.com' -DistinguishedName 'CN=Different,DC=example,DC=com') $true `
+        'A different recipient with the same route must block repair'
+
+    $commandCache = @{}
+    $firstCommand = Get-HrrAssessmentCommand -Name 'Enable-RemoteMailbox' -Cache $commandCache
+    $secondCommand = Get-HrrAssessmentCommand -Name 'Enable-RemoteMailbox' -Cache $commandCache
+    Assert-Equal ([object]::ReferenceEquals($firstCommand, $secondCommand)) $true `
+        'Assessment must reuse a resolved command within a run'
+    Assert-Equal $commandCache.Count 1 'Assessment must cache each command by name'
+    Assert-Equal ($null -eq (Get-HrrAssessmentCommand -Name 'Enable-HrrUnavailableTestCommand' -Cache $commandCache)) $true `
+        'Unavailable assessment commands must remain unavailable'
 
     $prefixedProvisioningOnline = $onlineForProvisioning.Raw | Select-Object *
     $prefixedProvisioningOnline.ExternalDirectoryObjectId = $cloudObjectId
@@ -476,6 +590,29 @@ function Assert-Equal {
             'Recipient details must HTML-encode values'
         Assert-Equal ([string]$escapedDetailXml.table.tbody.tr.td[1]) '' `
             'Recipient details must retain empty cells'
+
+        $proxyRecord = $record | Select-Object *
+        $proxyRecord.OnPremProxyAddresses = @('SMTP:alex@example.com', 'smtp:alias&<test>@example.com')
+        $proxyRecord.OnlineProxyAddresses = @('SMTP:alex@example.com')
+        $proxyRecord.ProxyAddressDifferences = @('<=:alias&<test>@example.com')
+        $proxyOutput = Join-Path $testOutput 'compact-proxies'
+        Export-HrrReports -Records @($proxyRecord) -Metadata $metadata -OutputPath $proxyOutput `
+            -Format Both -IncludeTimestamp:$false | Out-Null
+        $proxyCsv = Import-Csv -LiteralPath (Join-Path $proxyOutput 'HybridRecipientReconciliation.csv')
+        $proxyValue = 'SMTP:alex@example.com;smtp:alias&<test>@example.com'
+        Assert-Equal $proxyCsv[0].OnPremProxyAddresses $proxyValue 'CSV must retain the complete proxy address list'
+        $proxyHtml = Get-Content -LiteralPath (Join-Path $proxyOutput 'HybridRecipientReconciliation_Recipients.html') -Raw
+        $fallbackProxy = [regex]::Match($proxyHtml, '(?s)<noscript>.*?(<table>.*?</table>)')
+        [xml]$fallbackProxyTable = $fallbackProxy.Groups[1].Value
+        $onPremProxyColumn = [array]::IndexOf($reportColumns, 'OnPremProxyAddresses') + 1
+        $proxyDetails = $fallbackProxyTable.SelectSingleNode("/table/tbody/tr/td[$onPremProxyColumn]/details")
+        Assert-Equal ($null -ne $proxyDetails -and $proxyDetails.summary -eq 'Show addresses') $true `
+            'The no-JavaScript table must collapse proxy addresses in an expandable control'
+        Assert-Equal $proxyDetails.div.InnerText $proxyValue 'Expanded fallback proxy addresses must remain complete and encoded'
+        $proxyJson = [regex]::Match($proxyHtml, '(?s)<script type="application/json" id="recipient-data">(.*?)</script>')
+        $proxyRows = (ConvertFrom-Json -InputObject ('{"rows":' + $proxyJson.Groups[1].Value + '}')).rows
+        Assert-Equal $proxyRows[0][$onPremProxyColumn - 1] $proxyValue `
+            'Interactive data must retain full proxy addresses for display, filtering, and sorting'
 
         $scenarioRecords = @(
             ($record | Select-Object *)
@@ -816,6 +953,13 @@ function Assert-Equal {
                 try { Get-HrrOnPremisesCommand -Name 'Get-Recipient' | Out-Null } catch { $ambiguousError = $_.Exception.Message }
                 Assert-Equal ($ambiguousError -like '*Multiple possible on-premises*') $true `
                     'Multiple plausible on-premises commands must fail closed'
+                $ambiguousCache = @{}
+                for ($attempt = 0; $attempt -lt 2; $attempt++) {
+                    $cachedError = $null
+                    try { Get-HrrAssessmentCommand -Name 'Get-Recipient' -Cache $ambiguousCache | Out-Null } catch { $cachedError = $_.Exception.Message }
+                    Assert-Equal ($cachedError -like '*Multiple possible on-premises*') $true `
+                        'Cached command resolution errors must remain explicit and block assessment'
+                }
             } finally {
                 Remove-Module -ModuleInfo $otherOnPremModule, $onPremModule, $cloudModule -Force -ErrorAction SilentlyContinue
                 Set-Item Function:\Get-Recipient -Value $savedRecipientFunction
@@ -870,6 +1014,11 @@ function Assert-Equal {
         Assert-Equal ($integrationResult.StageTimingsSeconds.DirectoryLookup -ge 0 -and
             $integrationResult.StageTimingsSeconds.LoggingAndReports -ge 0) $true `
             'The public result must include stage timings in seconds'
+        foreach ($stage in @('Comparison', 'AssessmentPreparation', 'Assessment', 'ActionExecution')) {
+            $timing = $integrationResult.StageTimingsSeconds.PSObject.Properties[$stage]
+            Assert-Equal ($null -ne $timing -and $timing.Value -ge 0) $true `
+                "The public result must include a non-negative $stage timing"
+        }
         Assert-Equal $integrationResult.Records[0].Online.UserPrincipalName 'matched@example.com' `
             'Exchange Online UPN must be obtained from the active connection by external directory ID'
         Assert-Equal $integrationResult.Records[0].Online.IsDirSynced $true `
@@ -912,6 +1061,40 @@ function Assert-Equal {
             'Unknown synchronization state must block Exchange Online authoritative GUID repair'
         Assert-Equal @($guidPreview.Records[0].PlannedActions).Count 0 `
             'Unknown synchronization state must not produce a GUID repair action'
+        $localForRepair = $matchedOnPrem | Select-Object *
+        $localForRepair | Add-Member -NotePropertyName DistinguishedName -NotePropertyValue 'CN=Matched,DC=example,DC=com'
+        $localForRepair.RemoteRoutingAddress = 'wrong@tenant.mail.onmicrosoft.com'
+        $otherForRepair = $matchedOnPrem | Select-Object *
+        $otherForRepair | Add-Member -NotePropertyName DistinguishedName -NotePropertyValue 'CN=Other,DC=example,DC=com'
+        $otherForRepair.ExternalDirectoryObjectId = 'other-id'
+        $otherForRepair.Alias = 'other'
+        $otherForRepair.PrimarySmtpAddress = 'other@example.com'
+        $otherForRepair.UserPrincipalName = 'other@example.com'
+        $otherForRepair.ExchangeGuid = $cloudGuidMismatch.ExchangeGuid
+        $script:HrrMockOnPrem = @($localForRepair, $otherForRepair)
+        & $mockExoModule {
+            $script:users = @([pscustomobject]@{
+                ExternalDirectoryObjectId = 'matched-id'; UserPrincipalName = 'matched@example.com'; IsDirSynced = $false
+            })
+        }
+        try {
+            $routePreview = Invoke-HybridRecipientReconciliation -Context $context -Mode WhatIf `
+                -FixRemoteRoutingAddress -RemoteRoutingDomain 'tenant.mail.onmicrosoft.com' -ReportFormat CSV `
+                -OutputPath (Join-Path $integrationOutput 'routing-conflict') -LogPath ''
+            $routeRecord = @($routePreview.Records | Where-Object { $_.Online.ExternalDirectoryObjectId -eq 'matched-id' })[0]
+            Assert-Equal $routeRecord.RemediationStatus 'SkippedConflictingRoutingAddress' `
+                'A route already used by another recipient must block the repair plan'
+            Assert-Equal @($routeRecord.PlannedActions).Count 0 'A conflicting route must not be planned'
+            $conflictGuidPreview = Invoke-HybridRecipientReconciliation -Context $context -Mode WhatIf `
+                -FixExchangeGuid -RemediationAuthority ExchangeOnline -ReportFormat CSV `
+                -OutputPath (Join-Path $integrationOutput 'guid-conflict') -LogPath ''
+            $guidRecord = @($conflictGuidPreview.Records | Where-Object { $_.Online.ExternalDirectoryObjectId -eq 'matched-id' })[0]
+            Assert-Equal $guidRecord.RemediationStatus 'SkippedConflictingExchangeGuid' `
+                'A GUID already used by another recipient must block the repair plan'
+            Assert-Equal @($guidRecord.PlannedActions).Count 0 'A conflicting GUID must not be planned'
+        } finally {
+            $script:HrrMockOnPrem = @($matchedOnPrem)
+        }
         & $mockExoModule {
             $script:users = @(
                 [pscustomobject]@{ ExternalDirectoryObjectId = 'matched-id'; UserPrincipalName = 'matched@example.com'; IsDirSynced = $true }
