@@ -9,38 +9,65 @@ function Get-HrrAdObjectKind {
     return 'Unknown'
 }
 
+function New-HrrAdObjectIndex {
+    param([AllowEmptyCollection()][Parameter(Mandatory)][object[]]$DirectoryObjects)
+
+    $indexes = @{
+        ExternalDirectoryObjectId = @{}
+        PrimarySmtpAddress = @{}
+        UserPrincipalName = @{}
+        Alias = @{}
+        ExchangeGuid = @{}
+    }
+    for ($i = 0; $i -lt $DirectoryObjects.Count; $i++) {
+        $directoryObject = $DirectoryObjects[$i]
+        $valuesByName = @{
+            ExternalDirectoryObjectId = @($directoryObject.ADExternalDirectoryObjectId, $directoryObject.Raw.'msDS-ExternalDirectoryObjectId')
+            PrimarySmtpAddress = @($directoryObject.PrimarySmtpAddress, $directoryObject.Raw.mail, $directoryObject.Raw.proxyAddresses)
+            UserPrincipalName = @($directoryObject.UserPrincipalName, $directoryObject.Raw.userPrincipalName)
+            Alias = @($directoryObject.Alias, $directoryObject.Raw.mailNickname, $directoryObject.Raw.sAMAccountName)
+            ExchangeGuid = @($directoryObject.ExchangeGuid)
+        }
+        foreach ($name in $valuesByName.Keys) {
+            $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($value in @($valuesByName[$name] | ForEach-Object { $_ })) {
+                $normalized = ConvertTo-HrrNormalizedString $value -Smtp:($name -ne 'ExternalDirectoryObjectId')
+                if ($normalized -and $seen.Add($normalized)) {
+                    if (-not $indexes[$name].ContainsKey($normalized)) {
+                        $indexes[$name][$normalized] = [System.Collections.Generic.List[int]]::new()
+                    }
+                    $indexes[$name][$normalized].Add($i)
+                }
+            }
+        }
+    }
+    return @{ Objects = $DirectoryObjects; Indexes = $indexes }
+}
+
 function Get-HrrAdObjectMatch {
     param(
         [Parameter(Mandatory)][object]$Recipient,
         [AllowEmptyCollection()]
-        [Parameter(Mandatory)][object[]]$DirectoryObjects
+        [Parameter(Mandatory)][object[]]$DirectoryObjects,
+        [hashtable]$DirectoryIndex
     )
 
+    if (-not $DirectoryIndex) { $DirectoryIndex = New-HrrAdObjectIndex -DirectoryObjects $DirectoryObjects }
     $adExternalIdValues = @(Get-HrrAdExternalIdSearchValues $Recipient)
     foreach ($key in (Get-HrrCorrelationKeys $Recipient)) {
-        $adCandidates = [System.Collections.Generic.List[object]]::new()
-        foreach ($directoryObject in $DirectoryObjects) {
-            $values = switch ($key.Name) {
-                'ExternalDirectoryObjectId' { @($directoryObject.ADExternalDirectoryObjectId, $directoryObject.Raw.'msDS-ExternalDirectoryObjectId') }
-                'PrimarySmtpAddress' { @($directoryObject.PrimarySmtpAddress, $directoryObject.Raw.mail, $directoryObject.Raw.proxyAddresses) }
-                'UserPrincipalName' { @($directoryObject.UserPrincipalName, $directoryObject.Raw.userPrincipalName) }
-                'Alias' { @($directoryObject.Alias, $directoryObject.Raw.mailNickname, $directoryObject.Raw.sAMAccountName) }
-                default { @($directoryObject.ExchangeGuid) }
-            }
-            $matchedValues = @($values | ForEach-Object { $_ } | Where-Object {
-                if ($key.Name -eq 'ExternalDirectoryObjectId') {
-                    $adExternalIdValues -contains (ConvertTo-HrrNormalizedString $_)
-                } else {
-                    (ConvertTo-HrrNormalizedString $_ -Smtp) -eq $key.Value
+        $indexName = if ($key.Name -in @('ExternalDirectoryObjectId', 'PrimarySmtpAddress', 'UserPrincipalName', 'Alias')) { $key.Name } else { 'ExchangeGuid' }
+        $values = if ($key.Name -eq 'ExternalDirectoryObjectId') { $adExternalIdValues } else { @($key.Value) }
+        $matchedIndices = [System.Collections.Generic.HashSet[int]]::new()
+        foreach ($value in $values) {
+            if ($DirectoryIndex.Indexes[$indexName].ContainsKey([string]$value)) {
+                foreach ($index in $DirectoryIndex.Indexes[$indexName][[string]$value]) {
+                    [void]$matchedIndices.Add($index)
                 }
-            })
-            if ($matchedValues.Count -gt 0) {
-                $adCandidates.Add($directoryObject)
             }
         }
-        if ($adCandidates.Count -gt 0) {
+        if ($matchedIndices.Count -gt 0) {
             return [pscustomobject]@{
-                Objects = $adCandidates.ToArray()
+                Objects = @($matchedIndices | Sort-Object | ForEach-Object { $DirectoryIndex.Objects[$_] })
                 MatchMethod = "AD$($key.Name)"
             }
         }
@@ -76,7 +103,8 @@ function Get-HrrProvisioningAssessment {
         [AllowEmptyCollection()]
         [Parameter(Mandatory)][object[]]$OnPremRecipients,
         [AllowNull()][string]$RemoteRoutingDomain,
-        [string[]]$ExcludedTypes = @()
+        [string[]]$ExcludedTypes = @(),
+        [hashtable]$DirectoryIndex
     )
 
     $record.AdProvisioningStatus = $null
@@ -100,7 +128,7 @@ function Get-HrrProvisioningAssessment {
         return
     }
 
-    $match = Get-HrrAdObjectMatch -Recipient $Record.Online -DirectoryObjects $DirectoryInventory.Objects
+    $match = Get-HrrAdObjectMatch -Recipient $Record.Online -DirectoryObjects $DirectoryInventory.Objects -DirectoryIndex $DirectoryIndex
     if ($match.Objects.Count -eq 0) {
         if ($DirectoryInventory.Source -notin @('ActiveDirectoryModule', 'ActiveDirectoryLdap')) {
             $handler = Get-HrrProvisioningHandler $Record.Online

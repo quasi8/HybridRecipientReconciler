@@ -141,6 +141,8 @@ function Invoke-HybridRecipientReconciliation {
     $onPremError = $null
     $onlineError = $null
     $directory = [pscustomobject]@{ Available = $false; Objects = @(); Source = 'Unavailable'; Error = 'AD search not performed.' }
+    $stageTimer = [Diagnostics.Stopwatch]::StartNew()
+    $stageTimings = [ordered]@{}
     $metadata = [ordered]@{
         ExecutionId = $executionId
         StartedAt = $startedAt
@@ -189,6 +191,8 @@ function Invoke-HybridRecipientReconciliation {
             Write-Progress -Id $progressId -Activity $progressActivity `
                 -Status 'Using the supplied Exchange connection context...' -PercentComplete 12
         }
+        $stageTimings.Connections = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
+        $stageTimer.Restart()
 
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status 'Discovering on-premises Exchange recipients...' -PercentComplete 20
@@ -198,6 +202,8 @@ function Invoke-HybridRecipientReconciliation {
             $onPremError = $_.Exception.Message
             Write-Warning "On-premises Exchange recipient discovery failed: $onPremError The report is incomplete and remediation will be skipped."
         }
+        $stageTimings.OnPremisesDiscovery = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
+        $stageTimer.Restart()
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status ("On-premises discovery complete: {0} recipients." -f $onPrem.Count) -PercentComplete 35
         Write-Progress -Id $progressId -Activity $progressActivity `
@@ -216,6 +222,8 @@ function Invoke-HybridRecipientReconciliation {
                 $onlineError = "User attribute lookup failed: $($_.Exception.Message)"
                 Write-Warning "Exchange Online recipients were retrieved, but $onlineError Remediation will be skipped."
             }
+            $stageTimings.ExchangeOnlineDiscovery = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
+            $stageTimer.Restart()
         }
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status ("Exchange Online discovery complete: {0} recipients." -f $online.Count) -PercentComplete 55
@@ -241,10 +249,14 @@ function Invoke-HybridRecipientReconciliation {
             }
             $directoryInventoryLoadedForCorrelation = $directory.Available -or $directoryCommandAvailable
         }
+        $stageTimings.DirectoryLookup = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
+        $stageTimer.Restart()
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status 'Preparing recipient correlation...' -PercentComplete 68
         $correlations = @(Get-HrrCorrelations -OnPrem $compareOnPrem -Online $compareOnline `
             -DirectoryObjects @($directory.Objects) -ProgressId $progressId)
+        $stageTimings.Correlation = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
+        $stageTimer.Restart()
         $correlationIndex = 0
         $correlationTotal = $correlations.Count
         $comparisonMatches = 0
@@ -310,6 +322,11 @@ function Invoke-HybridRecipientReconciliation {
         }
 
         Write-Progress -Id $progressId -Activity $progressActivity `
+            -Status 'Preparing and validating remediation assessments...' -PercentComplete 84
+        $directoryIndex = if ($onlineOnly.Count -gt 0 -and $directory.Available -and -not ($onPremError -or $onlineError)) {
+            New-HrrAdObjectIndex -DirectoryObjects @($directory.Objects)
+        } else { $null }
+        Write-Progress -Id $progressId -Activity $progressActivity `
             -Status 'Planning and validating requested remediation...' -PercentComplete 84
         $assessmentIndex = 0
         foreach ($record in $records) {
@@ -343,7 +360,7 @@ function Invoke-HybridRecipientReconciliation {
                 }
                 Get-HrrProvisioningAssessment -Record $record -DirectoryInventory $directory `
                     -OnPremRecipients $onPrem -RemoteRoutingDomain $routing.Domain `
-                    -ExcludedTypes @($ExcludeRemediationType + $ExcludeObjectCreationType)
+                    -ExcludedTypes @($ExcludeRemediationType + $ExcludeObjectCreationType) -DirectoryIndex $directoryIndex
                 if ((Test-HrrTypeExcluded $record.Online $ExcludeObjectCreationType) -or
                     (Test-HrrTypeExcluded $record.Online $ExcludeRemediationType)) {
                     $record.RemediationEligible = $false
@@ -513,6 +530,8 @@ function Invoke-HybridRecipientReconciliation {
             }
         }
 
+        $stageTimings.ComparisonAndAssessment = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
+        $stageTimer.Restart()
         $metadata.Compared = $records.Count
         $metadata.Discrepancies = @($records | Where-Object ReconciliationStatus -eq 'Discrepancy').Count
         $retrievalErrorCount = @(@($onPremError, $onlineError) | Where-Object { $_ }).Count
@@ -595,6 +614,16 @@ function Invoke-HybridRecipientReconciliation {
         $reportFiles = Export-HrrReports -Records $reportRecords -Metadata ([pscustomobject]$metadata) `
             -OutputPath $OutputPath -Format $ReportFormat -SeparateScenarioCsv:$SeparateScenarioCsv `
             -IncludeTimestamp:$IncludeTimestamp
+        $stageTimings.LoggingAndReports = [Math]::Round($stageTimer.Elapsed.TotalSeconds, 3)
+        if ($LogPath -and (Test-HrrLogLevel -ConfiguredLevel $LogLevel -EventLevel $summaryLevel)) {
+            Write-HrrJsonLog -Path $LogPath -Event ([pscustomobject]@{
+                Level = $summaryLevel
+                ExecutionId = $executionId
+                Timestamp = [DateTime]::UtcNow.ToString('o')
+                EventType = 'StageTimings'
+                Seconds = [pscustomobject]$stageTimings
+            })
+        }
         Write-Progress -Id $progressId -Activity $progressActivity `
             -Status 'Reports generated.' -PercentComplete 100
         if ($FailureNotificationScript -and
@@ -627,6 +656,7 @@ function Invoke-HybridRecipientReconciliation {
             RetrievalErrorCount = $retrievalErrorCount
             DirectoryLookupAvailable = $directory.Available
             DirectoryLookupSource = $directory.Source
+            StageTimingsSeconds = [pscustomobject]$stageTimings
             Records = $records.ToArray()
             Audit = $audit.ToArray()
             ReportFiles = $reportFiles

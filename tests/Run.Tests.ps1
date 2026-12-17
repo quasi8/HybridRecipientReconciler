@@ -104,7 +104,9 @@ function Assert-Equal {
     Assert-Equal $result[0].MatchMethod 'ADExternalDirectoryObjectId' `
         'A User-prefixed AD ID must correlate by GUID even when SMTP and alias differ'
     Assert-Equal (Compare-HrrPair $result[0]).OnPremADExternalDirectoryObjectId "user_$cloudObjectId" `
-        'The report must retain the AD attribute including its prefix'
+        'Internal records must retain the AD attribute including its prefix'
+    Assert-Equal (Get-HrrReportRow (Compare-HrrPair $result[0])).OnPremADExternalDirectoryObjectId $cloudObjectId `
+        'Report rows must display the GUID without the User prefix'
     $directIdLocal = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
         DistinguishedName = $adIdLocal.DistinguishedName
         ExternalDirectoryObjectId = $cloudObjectId
@@ -120,6 +122,20 @@ function Assert-Equal {
         DistinguishedName = 'CN=Duplicate,OU=Users,DC=example,DC=com'
         'msDS-ExternalDirectoryObjectId' = $cloudObjectId
     }) -Side OnPremises
+    $adIndex = New-HrrAdObjectIndex -DirectoryObjects @($prefixedAd, $bareAd)
+    $indexedMatch = Get-HrrAdObjectMatch -Recipient $prefixedOnline -DirectoryObjects @($prefixedAd, $bareAd) -DirectoryIndex $adIndex
+    Assert-Equal $indexedMatch.Objects.Count 2 'Indexed AD matching must preserve ambiguity across prefixed and bare IDs'
+    Assert-Equal $indexedMatch.Objects[0].DistinguishedName $prefixedAd.DistinguishedName `
+        'Indexed AD matches must retain directory order'
+    $proxyAd = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
+        DistinguishedName = 'CN=Proxy,DC=example,DC=com'
+        mail = 'other@example.com'
+        proxyAddresses = @('SMTP:ad-id@example.com', 'smtp:ad-id@example.com')
+    }) -Side OnPremises
+    $proxyIndex = New-HrrAdObjectIndex -DirectoryObjects @($proxyAd)
+    $proxyMatch = Get-HrrAdObjectMatch -Recipient $adIdOnline -DirectoryObjects @($proxyAd) -DirectoryIndex $proxyIndex
+    Assert-Equal $proxyMatch.MatchMethod 'ADPrimarySmtpAddress' 'Indexed AD matching must find SMTP proxies'
+    Assert-Equal $proxyMatch.Objects.Count 1 'Multiple matching values on one AD object must not create ambiguity'
     $result = @(Get-HrrCorrelations -OnPrem @($adIdLocal) -Online @($prefixedOnline) `
         -DirectoryObjects @($prefixedAd, $bareAd))
     Assert-Equal $result[0].IdentityConflict 'DuplicateADExternalDirectoryObjectId' `
@@ -164,6 +180,12 @@ function Assert-Equal {
     $result = @(Get-HrrCorrelations -OnPrem @($groupLocal) -Online @($groupOnline) -DirectoryObjects @($groupAd))
     Assert-Equal $result[0].MatchMethod 'ADExternalDirectoryObjectId' `
         'A Group-prefixed AD ID must correlate with a group'
+    Assert-Equal (Get-HrrReportRow (Compare-HrrPair $result[0])).OnPremADExternalDirectoryObjectId $cloudObjectId `
+        'Report rows must display the GUID without the Group prefix'
+    Assert-Equal (ConvertTo-HrrDisplayAdExternalId 'User_not-a-guid') 'User_not-a-guid' `
+        'Malformed prefixed IDs must remain visible'
+    Assert-Equal (ConvertTo-HrrDisplayAdExternalId "Other_$cloudObjectId") "Other_$cloudObjectId" `
+        'Unknown prefixes must remain visible'
     $wrongFamilyLocal = ConvertTo-HrrSnapshot -Recipient ([pscustomobject]@{
         DistinguishedName = $groupLocal.DistinguishedName
         RecipientTypeDetails = 'RemoteUserMailbox'
@@ -814,11 +836,13 @@ function Assert-Equal {
             Assert-Equal ($script:HrrTestLdapFilter.Contains('(distinguishedName=CN=Matched,OU=Users,DC=example,DC=com)')) $true `
                 'LDAP must search for the on-premises recipient by DN'
             $ldapCsv = Import-Csv -LiteralPath (Join-Path $integrationOutput 'ldap/HybridRecipientReconciliation.csv')
-            Assert-Equal $ldapCsv[0].OnPremADExternalDirectoryObjectId "user_$cloudObjectId" `
+            Assert-Equal $ldapCsv[0].OnPremADExternalDirectoryObjectId $cloudObjectId `
                 'CSV must contain the retrieved AD external ID'
             $ldapHtml = Get-Content -LiteralPath (Join-Path $integrationOutput 'ldap/HybridRecipientReconciliation_Recipients.html') -Raw
-            Assert-Equal $ldapHtml.Contains("user_$cloudObjectId") $true `
-                'HTML must contain the retrieved AD external ID'
+            Assert-Equal $ldapHtml.Contains("user_$cloudObjectId") $false `
+                'HTML must not display the recognized prefix'
+            Assert-Equal $ldapHtml.Contains($cloudObjectId) $true `
+                'HTML must display the retrieved AD GUID'
             $script:HrrTestLdapId = 'User_ffffffff-ffff-ffff-ffff-ffffffffffff'
             $conflictReport = Invoke-HybridRecipientReconciliation -Context $context -Mode Report `
                 -ReportFormat CSV -OutputPath (Join-Path $integrationOutput 'ldap-conflict') -LogPath ''
@@ -843,6 +867,9 @@ function Assert-Equal {
         Assert-Equal $integrationResult.Matching 1 'Public report flow must correlate matched recipients'
         Assert-Equal $integrationResult.ExchangeOnlineDiscovered 1 'Public report flow must discover Exchange Online recipients'
         Assert-Equal $integrationResult.RetrievalErrorCount 0 'Public report flow must retain successful retrieval status'
+        Assert-Equal ($integrationResult.StageTimingsSeconds.DirectoryLookup -ge 0 -and
+            $integrationResult.StageTimingsSeconds.LoggingAndReports -ge 0) $true `
+            'The public result must include stage timings in seconds'
         Assert-Equal $integrationResult.Records[0].Online.UserPrincipalName 'matched@example.com' `
             'Exchange Online UPN must be obtained from the active connection by external directory ID'
         Assert-Equal $integrationResult.Records[0].Online.IsDirSynced $true `
@@ -1028,6 +1055,11 @@ function Assert-Equal {
         $verboseEvents = @(Get-Content -LiteralPath $verboseLog | ForEach-Object { $_ | ConvertFrom-Json })
         Assert-Equal (@($verboseEvents | Where-Object EventType -eq 'ObjectDetails').Count -gt 0) $true `
             'Verbose log level must include detailed object events'
+        $timingEvent = @($verboseEvents | Where-Object EventType -eq 'StageTimings')
+        Assert-Equal $timingEvent.Count 1 'The log must contain stage timings for the completed run'
+        Assert-Equal ($null -ne $timingEvent[0].Seconds.DirectoryLookup -and
+            $null -ne $timingEvent[0].Seconds.LoggingAndReports) $true `
+            'The timing event must include directory and report durations'
 
         $notificationScript = Join-Path $integrationOutput 'notify.ps1'
         $notificationMarker = Join-Path $integrationOutput 'notification-status.txt'

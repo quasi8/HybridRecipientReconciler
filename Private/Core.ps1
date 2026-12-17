@@ -119,6 +119,19 @@ function Get-HrrAdExternalIdSearchValues {
     return $values
 }
 
+function ConvertTo-HrrDisplayAdExternalId {
+    param([AllowNull()][object]$Value)
+
+    $text = [string]$Value
+    if ($text -match '^(?i:user|group)_(.+)$') {
+        $parsed = [guid]::Empty
+        if ([guid]::TryParseExact($Matches[1], 'D', [ref]$parsed) -and $parsed -ne [guid]::Empty) {
+            return $parsed.ToString()
+        }
+    }
+    return $Value
+}
+
 function ConvertTo-HrrSnapshot {
     [CmdletBinding()]
     param(
@@ -615,7 +628,7 @@ function Get-HrrReportRow {
         UserPrincipalName = $Record.UserPrincipalName
         RecipientType = $Record.RecipientType
         ExternalDirectoryObjectId = $Record.ExternalDirectoryObjectId
-        OnPremADExternalDirectoryObjectId = $Record.OnPremADExternalDirectoryObjectId
+        OnPremADExternalDirectoryObjectId = ConvertTo-HrrDisplayAdExternalId $Record.OnPremADExternalDirectoryObjectId
         IsDirSynced = $Record.IsDirSynced
         OnPremExchangeGuid = $Record.OnPremExchangeGuid
         OnlineExchangeGuid = $Record.OnlineExchangeGuid
